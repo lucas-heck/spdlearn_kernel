@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 from torch import Tensor
 
-from .functional import _cusolver_supported, cusolver_eigh
+from .functional import _cusolver_supported, cusolver_eigh, cusolver_eigvalsh
 
 
 class _KernelBackend:
@@ -16,15 +16,20 @@ class _KernelBackend:
         return cusolver_eigh(X)
 
     def eigvalsh(self, X: Tensor, UPLO: str = "L"):
-        result = self.eigh(X, UPLO=UPLO)
-        return NotImplemented if result is NotImplemented else result[0]
+        if UPLO != "L" or not _cusolver_supported(X):
+            return NotImplemented
+        return cusolver_eigvalsh(X)
 
 
 def _require_spd_learn_hooks():
     import spd_learn.functional as sf
 
     if not hasattr(sf, "set_spectral_backend") or not hasattr(sf, "spectral_backend"):
-        raise RuntimeError("spdlearn_kernel requires SPD Learn with spectral backend hooks")
+        raise RuntimeError(
+            "spdlearn_kernel requires SPD Learn with spectral backend hooks "
+            "(the PyPI release of spd-learn does not yet expose spectral_backend; "
+            "see README.md for installing the hook-enabled fork)."
+        )
     return sf
 
 

@@ -8,12 +8,19 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
+#include <cusolver_common.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include <algorithm>
 #include <climits>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#if !defined(CUSOLVER_VERSION) || (CUSOLVER_VERSION < 11701)
+#error \
+    "spdlearn_kernel requires CUDA Toolkit >= 12.6 Update 2 (cuSOLVER >= 11.7.1) providing cusolverDnXsyevBatched"
+#endif
 
 namespace {
 
@@ -51,8 +58,10 @@ __global__ void mask_failed_eigenpairs(const T* input, T* values, T* vectors, co
     return;
   for (int e = threadIdx.x; e < n; e += blockDim.x)
     values[b * n + e] = quiet_nan<T>();
-  for (size_t e = threadIdx.x; e < nn; e += blockDim.x)
-    vectors[b * nn + e] = quiet_nan<T>();
+  if (vectors != nullptr) {
+    for (size_t e = threadIdx.x; e < nn; e += blockDim.x)
+      vectors[b * nn + e] = quiet_nan<T>();
+  }
 }
 
 struct SolverState {
@@ -66,8 +75,14 @@ struct SolverState {
       TORCH_CUSOLVER_CHECK(status);
     }
   }
+  SolverState(const SolverState&) = delete;
+  SolverState& operator=(const SolverState&) = delete;
+  SolverState(SolverState&&) = delete;
+  SolverState& operator=(SolverState&&) = delete;
   ~SolverState() {
     cusolverDnDestroyParams(params);
+    // Guard against thread/process teardown after the CUDA runtime has unloaded.
+    // If cudaGetDevice fails, skipping destroy leaks harmlessly instead of crashing.
     int previous;
     if (cudaGetDevice(&previous) == cudaSuccess && cudaSetDevice(device_) == cudaSuccess) {
       cusolverDnDestroy(handle);
@@ -79,7 +94,46 @@ struct SolverState {
   int device_;
 };
 
-std::vector<at::Tensor> syev_batched(at::Tensor X) {
+const SolverState& get_solver(int dev) {
+  thread_local std::unordered_map<int, SolverState> solvers;
+  return solvers.try_emplace(dev, dev).first->second;
+}
+
+std::tuple<int, int, int> cusolver_version() {
+  int major = 0, minor = 0, patch = 0;
+  TORCH_CUSOLVER_CHECK(cusolverGetProperty(MAJOR_VERSION, &major));
+  TORCH_CUSOLVER_CHECK(cusolverGetProperty(MINOR_VERSION, &minor));
+  TORCH_CUSOLVER_CHECK(cusolverGetProperty(PATCH_LEVEL, &patch));
+  return {major, minor, patch};
+}
+
+std::tuple<int64_t, int64_t> workspace_query(int64_t batch, int64_t n, c10::ScalarType dtype,
+                                             bool compute_vectors) {
+  TORCH_CHECK(dtype == at::kFloat || dtype == at::kDouble, "dtype must be float32 or float64");
+  TORCH_CHECK(batch >= 0 && n >= 0, "batch and n must be non-negative");
+  if (batch == 0 || n == 0) {
+    return {0, 0};
+  }
+  TORCH_CHECK(n <= INT_MAX && n <= INT_MAX / n && batch <= INT_MAX / (n * n),
+              "cuSOLVER XsyevBatched requires batch * n * n <= INT_MAX");
+  int dev = 0;
+  C10_CUDA_CHECK(cudaGetDevice(&dev));
+  const auto& solver = get_solver(dev);
+  const auto stream = at::cuda::getCurrentCUDAStream(dev);
+  TORCH_CUSOLVER_CHECK(cusolverDnSetStream(solver.handle, stream));
+  const cudaDataType dt = (dtype == at::kDouble) ? CUDA_R_64F : CUDA_R_32F;
+  const cusolverEigMode_t jobz =
+      compute_vectors ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
+  const int64_t lda = std::max<int64_t>(1, n);
+  size_t dev_bytes = 0, host_bytes = 0;
+  TORCH_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+      solver.handle, solver.params, jobz, CUBLAS_FILL_MODE_LOWER, n, dt, nullptr, lda, dt, nullptr,
+      dt, &dev_bytes, &host_bytes, batch));
+  TORCH_CHECK(dev_bytes <= INT64_MAX && host_bytes <= INT64_MAX, "cuSOLVER workspace is too large");
+  return {static_cast<int64_t>(dev_bytes), static_cast<int64_t>(host_bytes)};
+}
+
+std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
   TORCH_CHECK(X.is_cuda(), "X must be a CUDA tensor");
   TORCH_CHECK(X.scalar_type() == at::kFloat || X.scalar_type() == at::kDouble,
               "X must be float32 or float64");
@@ -90,8 +144,11 @@ std::vector<at::Tensor> syev_batched(at::Tensor X) {
   TORCH_CHECK(X.numel() <= INT_MAX, "cuSOLVER XsyevBatched requires batch * n * n <= INT_MAX");
   auto W = at::empty({batch, n}, X.options());
   if (batch == 0 || n == 0) {
-    return {W, at::empty({batch, n, n}, X.options()),
-            at::zeros({batch}, X.options().dtype(at::kInt))};
+    if (compute_vectors) {
+      return {W, at::empty({batch, n, n}, X.options()),
+              at::zeros({batch}, X.options().dtype(at::kInt))};
+    }
+    return {W, at::zeros({batch}, X.options().dtype(at::kInt))};
   }
   auto info = at::empty({batch}, X.options().dtype(at::kInt));
   // cuSOLVER overwrites A. Allocate private column-major storage even when
@@ -99,16 +156,17 @@ std::vector<at::Tensor> syev_batched(at::Tensor X) {
   auto A = at::empty(X.sizes(), X.options());
   A.copy_(X.transpose(1, 2));
   const cudaDataType dt = (A.scalar_type() == at::kDouble) ? CUDA_R_64F : CUDA_R_32F;
+  const cusolverEigMode_t jobz =
+      compute_vectors ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
   const auto stream = at::cuda::getCurrentCUDAStream();
-  thread_local std::unordered_map<int, SolverState> solvers;
   const int dev = X.get_device();
-  const auto& solver = solvers.try_emplace(dev, dev).first->second;
+  const auto& solver = get_solver(dev);
   TORCH_CUSOLVER_CHECK(cusolverDnSetStream(solver.handle, stream));
   size_t dev_bytes = 0, host_bytes = 0;
   const int64_t lda = std::max<int64_t>(1, n);
   TORCH_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
-      solver.handle, solver.params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, dt,
-      A.data_ptr(), lda, dt, W.data_ptr(), dt, &dev_bytes, &host_bytes, batch));
+      solver.handle, solver.params, jobz, CUBLAS_FILL_MODE_LOWER, n, dt, A.data_ptr(), lda, dt,
+      W.data_ptr(), dt, &dev_bytes, &host_bytes, batch));
   TORCH_CHECK(dev_bytes <= INT64_MAX && host_bytes <= INT64_MAX, "cuSOLVER workspace is too large");
   auto dev_ws = at::empty({static_cast<int64_t>(dev_bytes)}, A.options().dtype(at::kByte));
   at::Tensor host_ws;
@@ -121,27 +179,44 @@ std::vector<at::Tensor> syev_batched(at::Tensor X) {
     host_ws = at::empty({static_cast<int64_t>(host_bytes)},
                         at::TensorOptions().dtype(at::kByte).device(at::kCPU).pinned_memory(true));
     host_ptr = host_ws.data_ptr();
+    // Register the stream with PyTorch's caching host allocator before submitting
+    // solver work so pinned storage is not recycled while the stream is active.
+    TORCH_CHECK(at::getHostAllocator(at::kCUDA)->record_event(
+                    host_ptr, host_ws.storage().data_ptr().get_context(), stream.unwrap()),
+                "Failed to record CUDA stream event for cuSOLVER pinned host workspace");
   }
-  TORCH_CUSOLVER_CHECK(cusolverDnXsyevBatched(
-      solver.handle, solver.params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, dt,
-      A.data_ptr(), lda, dt, W.data_ptr(), dt, dev_ws.data_ptr(), dev_bytes, host_ptr, host_bytes,
-      info.data_ptr<int>(), batch));
-  if (host_bytes > 0) {
-    at::getHostAllocator(at::kCUDA)->record_event(
-        host_ptr, host_ws.storage().data_ptr().get_context(), stream.unwrap());
-  }
+  TORCH_CUSOLVER_CHECK(cusolverDnXsyevBatched(solver.handle, solver.params, jobz,
+                                              CUBLAS_FILL_MODE_LOWER, n, dt, A.data_ptr(), lda, dt,
+                                              W.data_ptr(), dt, dev_ws.data_ptr(), dev_bytes,
+                                              host_ptr, host_bytes, info.data_ptr<int>(), batch));
   // Forward failures through the public API without a host-side info check.
   AT_DISPATCH_FLOATING_TYPES(A.scalar_type(), "mask_failed_eigenpairs", [&] {
+    scalar_t* vec_ptr = compute_vectors ? A.data_ptr<scalar_t>() : nullptr;
     mask_failed_eigenpairs<<<static_cast<unsigned>(batch), 128, 0, stream>>>(
-        X.data_ptr<scalar_t>(), W.data_ptr<scalar_t>(), A.data_ptr<scalar_t>(),
-        info.data_ptr<int>(), static_cast<int>(n), X.stride(0), X.stride(1), X.stride(2));
+        X.data_ptr<scalar_t>(), W.data_ptr<scalar_t>(), vec_ptr, info.data_ptr<int>(),
+        static_cast<int>(n), X.stride(0), X.stride(1), X.stride(2));
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {W, A.transpose(1, 2), info};
+  if (compute_vectors) {
+    return {W, A.transpose(1, 2), info};
+  }
+  return {W, info};
+}
+
+std::vector<at::Tensor> syev_batched(at::Tensor X) { return syev_batched_impl(std::move(X), true); }
+
+std::vector<at::Tensor> syev_batched_eigvalsh(at::Tensor X) {
+  return syev_batched_impl(std::move(X), false);
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("syev_batched", &syev_batched, "Batched cuSOLVER eigh without host info check (CUDA)");
+  m.def("syev_batched_eigvalsh", &syev_batched_eigvalsh,
+        "Batched cuSOLVER eigvalsh (NOVECTOR) without host info check (CUDA)");
+  m.def("cusolver_version", &cusolver_version,
+        "Return the runtime (major, minor, patch) version of the loaded libcusolver");
+  m.def("workspace_query", &workspace_query,
+        "Return (dev_bytes, host_bytes) workspace requested by cusolverDnXsyevBatched");
 }

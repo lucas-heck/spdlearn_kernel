@@ -7,14 +7,17 @@ from torch import Tensor
 
 from . import _ext
 
+_AUTOCAST_DTYPES = (torch.float16, torch.bfloat16)
+
 
 def _cusolver_supported(X: Tensor) -> bool:
+    # float16/bfloat16 are accepted only under CUDA autocast, where the ops below are
+    # registered to run in float32 (PyTorch has no half-precision eigh kernel).
+    dtype_ok = X.dtype in (torch.float32, torch.float64) or (
+        X.dtype in _AUTOCAST_DTYPES and torch.is_autocast_enabled("cuda")
+    )
     return (
-        X.is_cuda
-        and X.dtype in (torch.float32, torch.float64)
-        and X.ndim >= 2
-        and X.shape[-1] == X.shape[-2]
-        and X.shape[-1] >= 1
+        X.is_cuda and dtype_ok and X.ndim >= 2 and X.shape[-1] == X.shape[-2] and X.shape[-1] >= 1
     )
 
 
@@ -52,7 +55,6 @@ def _eigh_backward(ctx, gS, gU):
     if gS is not None:
         if inner is None:
             return (U * gS.unsqueeze(-2)) @ U.mT
-        inner = inner.clone()
         inner.diagonal(dim1=-2, dim2=-1).add_(gS)
     if inner is None:
         return torch.zeros_like(U)
@@ -62,11 +64,45 @@ def _eigh_backward(ctx, gS, gU):
 _eigh_op.register_autograd(_eigh_backward, setup_context=_eigh_setup)
 
 
+@torch.library.custom_op("spdlearn_kernel::eigvalsh_op", mutates_args=())
+def _eigvalsh_op(X: Tensor) -> Tensor:
+    n = X.shape[-1]
+    S, _ = _ext.load().syev_batched_eigvalsh(X.reshape(-1, n, n))
+    return S.reshape(X.shape[:-1])
+
+
+@_eigvalsh_op.register_fake
+def _(X: Tensor) -> Tensor:
+    return X.new_empty(X.shape[:-1])
+
+
+# Under torch.autocast("cuda"), cast reduced-precision inputs to float32 (outputs and
+# gradients stay float32), mirroring autocast's float32 op list.
+torch.library.register_autocast("spdlearn_kernel::eigh_op", "cuda", torch.float32)
+torch.library.register_autocast("spdlearn_kernel::eigvalsh_op", "cuda", torch.float32)
+
+
 def cusolver_eigh(X: Tensor) -> tuple[Tensor, Tensor]:
     """Use batched cuSOLVER for real float32/float64 CUDA matrices with n >= 1."""
     if not _cusolver_supported(X):
         return torch.linalg.eigh(X)
+    if torch.autograd.forward_ad.unpack_dual(X).tangent is not None:
+        return torch.linalg.eigh(X.float() if X.dtype in _AUTOCAST_DTYPES else X)
     return _eigh_op(X)
+
+
+def cusolver_eigvalsh(X: Tensor) -> Tensor:
+    """Use batched cuSOLVER eigenvalues-only when gradients are not required."""
+    if not _cusolver_supported(X):
+        return torch.linalg.eigvalsh(X)
+    # Forward AD is independent of no_grad() and requires_grad. Native linalg
+    # propagates the tangent, including under torch.func.jvp.
+    if torch.autograd.forward_ad.unpack_dual(X).tangent is not None:
+        return torch.linalg.eigvalsh(X.float() if X.dtype in _AUTOCAST_DTYPES else X)
+    if torch.is_grad_enabled() and X.requires_grad:
+        # Backward for eigvalsh requires eigenvectors U: dL/dX = U diag(gS) U^T.
+        return _eigh_op(X)[0]
+    return _eigvalsh_op(X)
 
 
 def eigh(X: Tensor, *, solver: str = "auto") -> tuple[Tensor, Tensor]:
@@ -79,3 +115,16 @@ def eigh(X: Tensor, *, solver: str = "auto") -> tuple[Tensor, Tensor]:
     if solver == "cusolver" and not _cusolver_supported(X):
         raise ValueError("cuSOLVER requires square float32/float64 CUDA matrices with n >= 1")
     return cusolver_eigh(X)
+
+
+def eigvalsh(X: Tensor, *, solver: str = "auto") -> Tensor:
+    """Return ascending eigenvalues using the lower triangle.
+
+    Uses ``CUSOLVER_EIG_MODE_NOVECTOR`` when autograd is not active for ``X``,
+    falling back to eigenvector computation when gradients are required.
+    """
+    if solver not in ("auto", "cusolver"):
+        raise ValueError("solver must be 'auto' or 'cusolver'")
+    if solver == "cusolver" and not _cusolver_supported(X):
+        raise ValueError("cuSOLVER requires square float32/float64 CUDA matrices with n >= 1")
+    return cusolver_eigvalsh(X)

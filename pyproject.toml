@@ -27,30 +27,34 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["torch>=2.4", "spd-learn", "ninja"]
+dependencies = [
+  "torch>=2.8",
+  "spd-learn @ git+https://github.com/lucas-heck/spd_learn.git@integration",
+  "ninja",
+  "setuptools",
+]
 
 [dependency-groups]
-dev = ["mypy>=1.14", "pre-commit>=4.0", "pytest>=8.0", "ruff>=0.8"]
+dev = [
+  "mypy>=1.14",
+  "pre-commit>=4.0",
+  "pytest>=8.0",
+  "ruff>=0.8",
+  "scipy>=1.13",
+]
 
-[tool.uv.sources]
-spd-learn = { git = "https://github.com/lucas-heck/spd_learn.git", branch = "integration" }
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spdlearn_kernel"]
 
 [tool.hatch.build.targets.sdist]
-include = [
-  "/src",
-  "/tests",
-  "/README.md",
-  "/LICENSE",
-  "/pyproject.toml",
-  "/.pre-commit-config.yaml",
-  "/.clang-format",
-]
+exclude = ["uv.lock", ".github"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["model_compatibility: extended SPD Learn model parity and CUDA graph checks"]
 
 [tool.ruff]
 line-length = 100
