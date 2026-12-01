@@ -1,0 +1,73 @@
+# Manual GPU CI for numerical, sync-free, CUDA graph, and compatibility verification.
+#
+# GitHub-hosted GPU runners require a Team or Enterprise plan, so this workflow is
+# manual-only (`workflow_dispatch`) and never runs automatically. The same checks run
+# locally on any CUDA machine (see "Verify" in README.md):
+#   SPDLEARN_KERNEL_STRICT_GPU_CI=1 uv run pytest -v
+#   SPDLEARN_KERNEL_STRICT_GPU_CI=1 uv run pytest -v -m model_compatibility
+#
+# To run it on GitHub, register a self-hosted runner with the labels below, start it
+# only while needed, and dispatch the workflow from `main`. Never add a `pull_request`
+# trigger: fork PRs must not run on a self-hosted runner.
+
+name: GPU CI (Numerical, Sync-Free & CUDA Graph Tests)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gpu-tests:
+    name: GPU Verification Suite
+    if: github.ref == 'refs/heads/main'
+    # Update labels to match your self-hosted GPU runner.
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 30
+    env:
+      SPDLEARN_KERNEL_STRICT_GPU_CI: "1"
+      SPDLEARN_KERNEL_VERBOSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record GPU and CUDA environment
+        run: |
+          nvidia-smi
+          nvcc --version
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sync environment
+        run: |
+          uv sync --group dev
+          printf '%s\n' "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify runtime compatibility and cuSOLVER version
+        run: |
+          .venv/bin/python - <<'PY'
+          import json, spdlearn_kernel as K
+          info = K.runtime_info(load_extension=True)
+          print(json.dumps(info, indent=2))
+          assert info["cuda_available"], "CUDA must be available in GPU CI"
+          assert info["cusolver_version"] is not None
+          PY
+
+      - name: Run default GPU and numerical tests (strict mode)
+        run: .venv/bin/pytest -v
+
+      - name: Run extended model compatibility tests
+        run: .venv/bin/pytest -v -m model_compatibility
+
+      - name: Smoke-test examples on GPU
+        run: |
+          .venv/bin/python examples/basic_usage.py
+          .venv/bin/python examples/cuda_graph_training.py
+          .venv/bin/python examples/compile_training.py
+          .venv/bin/python examples/custom_spectral_layer.py

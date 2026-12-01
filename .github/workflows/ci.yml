@@ -1,0 +1,107 @@
+name: CI (Lint, CPU Tests, Packaging, CUDA Compile Matrix)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-cpu-tests:
+    name: Lint, Typecheck & CPU Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU test dependencies
+        run: |
+          uv venv
+          # Install CPU-only torch first; the editable install below keeps it.
+          uv pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.8"
+          uv pip install -e . pytest mypy scipy "ruff==0.15.0"
+
+      - name: Ruff lint and format check
+        run: |
+          .venv/bin/ruff check src tests examples
+          .venv/bin/ruff format --check src tests examples
+
+      - name: Mypy typecheck
+        run: .venv/bin/mypy src/spdlearn_kernel
+
+      - name: Check CUDA formatting (clang-format 20.1.0)
+        run: uvx clang-format==20.1.0 --dry-run --Werror src/spdlearn_kernel/csrc/cusolver.cu
+
+      - name: Run CPU tests (fallback, packaging, metadata)
+        run: .venv/bin/pytest -v
+
+      - name: Verify wheel contains CUDA source
+        run: |
+          uv build --wheel --out-dir dist
+          .venv/bin/python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("spdlearn_kernel/csrc/cusolver.cu") for n in names), names
+          print("Verified wheel contains cusolver.cu:", wheels[0])
+          PY
+
+  cuda-compile-matrix:
+    name: CUDA Compile-Only (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "Floor: CUDA 12.6u3 + PyTorch 2.8 cu126"
+            image: "nvidia/cuda:12.6.3-devel-ubuntu22.04"
+            torch_spec: "torch==2.8.0"
+            torch_index: "https://download.pytorch.org/whl/cu126"
+            arch_list: "7.5;8.0;8.6;8.9;9.0"
+          - label: "CUDA 12.8 + PyTorch cu128"
+            image: "nvidia/cuda:12.8.0-devel-ubuntu22.04"
+            torch_spec: "torch>=2.8"
+            torch_index: "https://download.pytorch.org/whl/cu128"
+            arch_list: "7.5;8.0;8.6;8.9;9.0;12.0"
+          - label: "CUDA 13.0 + PyTorch cu130"
+            image: "nvidia/cuda:13.0.0-devel-ubuntu24.04"
+            torch_spec: "torch>=2.9"
+            torch_index: "https://download.pytorch.org/whl/cu130"
+            arch_list: "7.5;8.0;8.6;8.9;9.0;12.0"
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build tools
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends \
+            ninja-build git curl ca-certificates build-essential
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compile CUDA extension without GPU
+        env:
+          TORCH_CUDA_ARCH_LIST: ${{ matrix.arch_list }}
+          SPDLEARN_KERNEL_VERBOSE: "1"
+        run: |
+          uv venv --python 3.11 .venv
+          uv pip install --python .venv/bin/python --index-url ${{ matrix.torch_index }} "${{ matrix.torch_spec }}"
+          uv pip install --python .venv/bin/python --no-deps -e .
+          uv pip install --python .venv/bin/python ninja setuptools
+          .venv/bin/python -c "from spdlearn_kernel import _ext; mod = _ext.build_only(); print('Built:', mod.__file__)"
