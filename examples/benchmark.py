@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 # Copyright (c) 2026, Lucas Heck and SPD Learn Developers.
 
+"""Time spectral layers and model training steps in one process with CUDA events."""
+
 from __future__ import annotations
 
 import argparse
@@ -100,13 +102,14 @@ def _capture_graph(fn, warmup: int = 3) -> torch.cuda.CUDAGraph:
 
 
 def _report(label: str, stock, eager, graph, args) -> None:
-    import spdlearn_kernel as K
-
     config = (args.warmup, args.rep, args.iters)
     stock_ms = _do_bench(stock, *config)
     if args.stock_only:
         print(f"{label:<20} {stock_ms:9.3f}")
         return
+
+    import spdlearn_kernel as K
+
     with K.use_backend():
         eager_ms = _do_bench(eager, *config)
     graph_ms = _do_bench(graph.replay, *config)
@@ -117,8 +120,6 @@ def _report(label: str, stock, eager, graph, args) -> None:
 
 
 def _bench_ops(args, dtype: torch.dtype) -> None:
-    import spdlearn_kernel as K
-
     print("\nReEig + LogEig forward/backward")
     if args.stock_only:
         print(f"{'matrix size':<20} {'stock ms':>9}")
@@ -139,6 +140,8 @@ def _bench_ops(args, dtype: torch.dtype) -> None:
 
         graph = None
         if not args.stock_only:
+            import spdlearn_kernel as K
+
             X_static = X.detach().clone().requires_grad_(True)
             with K.use_backend():
                 graph = _capture_graph(lambda: step(X_static))
@@ -146,8 +149,6 @@ def _bench_ops(args, dtype: torch.dtype) -> None:
 
 
 def _bench_models(args, dtype: torch.dtype) -> None:
-    K = None if args.stock_only else __import__("spdlearn_kernel")
-
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     print(
         f"\nModel training step (batch={args.model_batch}, chans={args.n_chans}, "
@@ -184,9 +185,10 @@ def _bench_models(args, dtype: torch.dtype) -> None:
             _report(name, lambda: step(stock, optimizer_stock, X, target), None, None, args)
             continue
 
-        assert K is not None
-        eager = K.patch_model(copy.deepcopy(stock))
-        captured = K.patch_model(copy.deepcopy(stock))
+        import spdlearn_kernel as K
+
+        eager = K.patch_model(copy.deepcopy(stock), force_cusolver_lu=True)
+        captured = K.patch_model(copy.deepcopy(stock), force_cusolver_lu=True)
         optimizer_eager = torch.optim.AdamW(eager.parameters(), lr=1e-3, weight_decay=1e-3)
         optimizer_graph = torch.optim.AdamW(
             captured.parameters(),
@@ -222,27 +224,25 @@ def main() -> None:
     p.add_argument("--dtype", choices=["fp32", "fp64"], default="fp32")
     p.add_argument("--only", choices=["all", "ops", "models", "step"], default="all")
     p.add_argument("--stock-only", action="store_true", help="Benchmark stock SPD Learn only.")
-    p.add_argument("--warmup", type=int, default=15)
+    p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--rep", type=int, default=20)
-    p.add_argument("--iters", type=int, default=10)
+    p.add_argument("--iters", type=int, default=5)
     args = p.parse_args()
 
+    if args.warmup < 0 or args.rep < 1 or args.iters < 1:
+        p.error("--warmup must be nonnegative and --rep and --iters must be positive")
     if not torch.cuda.is_available():
         raise SystemExit("CUDA device is required to run benchmarks.")
 
     torch.manual_seed(0)
-    if not args.stock_only:
-        import spdlearn_kernel as K
-
-        K._ext.load()
     dtype = {"fp32": torch.float32, "fp64": torch.float64}[args.dtype]
     print(
         f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, "
         f"spd_learn {spd_learn.__version__} ({spd_learn.__file__}), {args.dtype}"
     )
-    if args.only in ("all", "ops"):
+    if args.dims and args.only in ("all", "ops"):
         _bench_ops(args, dtype)
-    if args.only in ("all", "models", "step"):
+    if args.models and args.only in ("all", "models", "step"):
         _bench_models(args, dtype)
 
 
