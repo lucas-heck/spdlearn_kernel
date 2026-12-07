@@ -33,14 +33,14 @@ jobs:
 
       - name: Ruff lint and format check
         run: |
-          .venv/bin/ruff check src tests examples
-          .venv/bin/ruff format --check src tests examples
+          .venv/bin/ruff check src tests examples torch-ext
+          .venv/bin/ruff format --check src tests examples torch-ext
 
       - name: Mypy typecheck
         run: .venv/bin/mypy src/spdlearn_kernel
 
       - name: Check CUDA formatting (clang-format 20.1.0)
-        run: uvx clang-format==20.1.0 --dry-run --Werror src/spdlearn_kernel/csrc/cusolver.cu
+        run: uvx clang-format==20.1.0 --dry-run --Werror src/spdlearn_kernel/csrc/cusolver.cu torch-ext/torch_binding.cpp
 
       - name: Run CPU tests (fallback, packaging, metadata)
         run: .venv/bin/pytest -v

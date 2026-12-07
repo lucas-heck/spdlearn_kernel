@@ -4,19 +4,18 @@ An optional cuSOLVER backend for [SPD Learn](https://github.com/spdlearn/spd_lea
 
 It computes batched symmetric eigendecompositions (`eigh` and inference-optimized `NOVECTOR` `eigvalsh`) for real `float32` and `float64` CUDA tensors while keeping solver status on the GPU, eliminating host-device synchronizations so spectral layers run asynchronously and can be captured inside a `torch.cuda.CUDAGraph`.
 
-> This repository should become pretty much obsolete once PyTorch exposes sync-free `eigh_ex` / `svd_ex` and uses `solve_ex` in Cayley parametrizations.
-
 ## Install
 
-Requires **Linux**, an **NVIDIA GPU**, **PyTorch >= 2.8**, a **CUDA Toolkit >= 12.6 Update 2** (`nvcc`), and a PyTorch CUDA wheel bundling **`libcusolver >= 11.7.1`**.
+Both paths require Linux, an NVIDIA GPU with a compatible driver, and a CUDA-enabled PyTorch installation.
 
-Installing from this checkout with pip also installs SPD Learn from the fork’s [`integration` branch](https://github.com/lucas-heck/spd_learn/tree/integration). To reproduce the development and CI dependency versions, use `uv sync --locked`.
+- **Local JIT build.** Use PyTorch >= 2.8, CUDA Toolkit >= 12.6 Update 2 (including `nvcc`), and a PyTorch CUDA wheel bundling `libcusolver >= 11.7.1`.
+- **Prebuilt Hugging Face kernel.** Use an artifact compatible with your PyTorch version, CUDA runtime, and GPU architecture. The prebuilt artifact loads without a local CUDA Toolkit or `nvcc`. See [Prebuilt Hugging Face eigensolver](#prebuilt-hugging-face-eigensolver).
 
 ```bash
 pip install -e .
 ```
 
-The C++/CUDA extension compiles with Ninja on first CUDA use (~11 s, cached afterwards).
+The JIT backend compiles the C++/CUDA extension with Ninja on first CUDA use (~11 s, cached afterwards).
 
 ## Use
 
@@ -41,9 +40,39 @@ eigenvalues_only = kernel.eigvalsh(matrices)  # NOVECTOR path under torch.no_gra
 - Nonfinite lower-triangle inputs, nonfinite eigenvalues, or nonzero cuSOLVER `info` produce `NaN` eigenpairs on device without copying `info` to the host.
 - `kernel.enable()` / `kernel.disable()` toggle the backend globally; `kernel.runtime_info(load_extension=True)` reports detected PyTorch/CUDA/cuSOLVER versions.
 
+## Prebuilt Hugging Face eigensolver
+
+The standard installation includes the Hugging Face `kernels` loader. Use it to load a prebuilt cuSOLVER eigensolver and train without `nvcc` or a local CUDA extension build.
+
+```python
+from pathlib import Path
+from kernels import get_local_kernel
+import spdlearn_kernel as kernel
+
+artifact = get_local_kernel(Path("/path/to/hub-variant"))
+values, vectors = artifact.eigh(matrices)
+
+with kernel.use_backend(hub_kernel=artifact):
+    output = model(inputs)
+```
+
+SPD Learn routes eigendecompositions in the context, including those used by `ReEig` and `LogEig`, through the artifact. The prebuilt path handles float32 and float64 CUDA tensors with `UPLO="L"`. Calls requiring autograd through `eigh` itself use PyTorch, while SPD Learn's spectral functions supply their own backward.
+
+- Build a local Linux CUDA variant:
+  ```bash
+  ./scripts/build_hub_preview.sh /path/to/hub-variant
+  ```
+- Run the SPDNet training example:
+  ```bash
+  python examples/hub_training.py --local /path/to/hub-variant
+  # Once published to the Hub, pin a full 40-character commit SHA:
+  # python examples/hub_training.py --repo <owner/repo> --revision <40-hex-sha>
+  ```
+- Enter the backend context outside `torch.compile(fullgraph=True)` or before CUDA graph capture. For SPDNet CUDA Graph replay, apply `kernel.sync_free_cayley(model, force_cusolver_lu=True)` before capture. Try either mode with `examples/hub_training.py --mode compile` or `--mode cuda-graph`.
+
 ## Benchmark Summary
 
-Training-step speedup of CUDA graph replay + kernel over stock SPD Learn (default `AdamW`) on all 18 SPD Learn models (`float32`, `batch=32`, `n_chans=22`, `n_times=1000`, `n_outputs=4`), using the same `spd_learn` codebase (`integration` @ `d19134b`) for every configuration. Each configuration ran in fresh interleaved subprocesses with 3 repeats, and all 18 models passed a multi-step replay parity gate.
+Training-step speedup of CUDA graph replay + kernel over stock SPD Learn (default `AdamW`) on all 18 SPD Learn models (`float32`, `batch=32`, `n_chans=22`, `n_times=1000`, `n_outputs=4`), using the same `spd_learn` codebase for every configuration. Each configuration ran in fresh interleaved subprocesses with 3 repeats, and all 18 models passed a multi-step replay parity gate.
 
 GPU: **RTX 5070** (`sm_120`, Blackwell) with PyTorch `2.15.0+cu132`, cuSOLVER `12.2.0`
 
@@ -66,22 +95,14 @@ Each model and mode ran one sweep in a single process on the RTX 5070 with PyTor
 | `SPDMetaFormer` | 84.84 / 185.94 s | 55.72 / 102.37 s | **35.12** / **99.19** s |
 | `GraphCSPNet` | 79.49 / 183.95 s | 75.97 / 172.13 s | **56.75** / **162.80** s |
 
-Upstream SPD Learn is pinned to `50bd4db`. The kernel modes use SPD Learn integration `d19134b` and kernel revision `c791fab`. Both compiled modes use `torch.compile(mode="reduce-overhead")` on the model and AdamW step. Upstream GraphCSPNet uses CUDA graph output cloning.
+Both compiled modes use `torch.compile(mode="reduce-overhead")` on the model and AdamW step. Upstream GraphCSPNet uses CUDA graph output cloning.
 
 Graph + kernel covers the full-batch training step with a single capture ([graph example](examples/cuda_graph_training.py)). Compile + kernel can recover its startup cost when training steps are faster and the compiled code is reused across runs ([compile example](examples/compile_training.py)).
 
 ## Verify
 
 ```bash
-# Default GPU and numerical tests (strict mode requires CUDA and SPD Learn hooks)
-SPDLEARN_KERNEL_STRICT_GPU_CI=1 uv run pytest -v
-
-# Extended model compatibility checks (also run when GPU CI is triggered manually)
-SPDLEARN_KERNEL_STRICT_GPU_CI=1 uv run pytest -v -m model_compatibility
-
-# Quick benchmark: stock vs eager + kernel vs CUDA graph + kernel (ops and all 18 models):
-uv run python examples/benchmark.py
-
-# Stock-only float64 baseline with a smaller operator workload
-uv run python examples/benchmark.py --stock-only --dtype fp64 --only ops --batch 32 --dims 16,32
+uv run pytest -v                              # tests (set SPDLEARN_HUB_ARTIFACT=/path/to/hub-variant for Hub tests)
+uv run pytest -v -m model_compatibility       # extended model compatibility
+uv run python examples/benchmark.py           # ops + 18-model benchmark
 ```

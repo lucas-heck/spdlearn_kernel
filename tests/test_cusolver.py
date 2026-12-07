@@ -6,6 +6,7 @@ import sys
 from unittest.mock import patch
 
 import pytest
+import spd_learn.functional as sf
 import torch
 from spd_learn.modules import LogEig
 
@@ -29,16 +30,6 @@ def _require_cuda_available() -> None:
         if STRICT_GPU_CI:
             pytest.fail("SPDLEARN_KERNEL_STRICT_GPU_CI=1 requires a CUDA device")
         pytest.skip("needs CUDA")
-
-
-def _require_hooks():
-    import spd_learn.functional as sf
-
-    if not hasattr(sf, "spectral_backend"):
-        if STRICT_GPU_CI:
-            pytest.fail("SPDLEARN_KERNEL_STRICT_GPU_CI=1 requires spd_learn spectral_backend hooks")
-        pytest.skip("requires spd_learn spectral_backend hooks")
-    return sf
 
 
 def random_spd(batch, n, dtype=torch.float64, device="cuda", cond=1e3, seed=0):
@@ -349,7 +340,6 @@ def test_cpu_fallback_and_archived_options():
 @needs_cuda
 def test_backend_scope_and_spd_learn_backward():
     _require_cuda_available()
-    sf = _require_hooks()
 
     X = random_spd((8,), 12)
     log = LogEig(upper=True)
@@ -382,7 +372,20 @@ def test_eigh_compile_fullgraph():
     s, U = solve(empty)
     ref_s, ref_U = K.cusolver_eigh(empty)
     assert s.shape == ref_s.shape and U.shape == ref_U.shape
-    assert U.stride() == ref_U.stride()
+    assert U.stride() == ref_U.stride() == empty.new_empty(empty.shape).mT.stride()
+
+    # Data-dependent batch sizes, including zero and 4D batches, must not guard in the fake kernel.
+    for Y in (random_spd((3,), 5), random_spd((3, 2), 5)):
+        masked = torch.compile(lambda Z, mask: K.cusolver_eigh(Z[mask]), fullgraph=True)
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            for mask in ([False, False, False], [False, True, False], [True, False, True]):
+                mask = torch.tensor(mask, device="cuda")
+                s, U = masked(Y, mask)
+                ref_s, ref_U = K.cusolver_eigh(Y[mask])
+                torch.testing.assert_close(s, ref_s)
+                assert U.shape == ref_U.shape
+                assert U.stride() == ref_U.stride() == ref_U.new_empty(ref_U.shape).mT.stride()
+                torch.testing.assert_close((U * s.unsqueeze(-2)) @ U.mT, Y[mask])
 
 
 def _autocast_inputs(seed=0):
@@ -471,7 +474,6 @@ def test_autocast_reduced_precision_runs_in_float32(half):
 @needs_cuda
 def test_autocast_reduced_precision_compile_and_spd_learn():
     _require_cuda_available()
-    sf = _require_hooks()
     A, _ = _autocast_inputs(seed=4)
     Xh = A.half()
 
@@ -566,11 +568,6 @@ def test_cayley_complex_batched_capture_and_force_cusolver_lu():
 def _build_test_model(name: str):
     import spd_learn.models as sm
 
-    cls_name = {"SPDNet_fused": "SPDNet"}.get(name, name)
-    if not hasattr(sm, cls_name):
-        if STRICT_GPU_CI:
-            pytest.fail(f"{cls_name} is missing in installed spd_learn under strict GPU CI")
-        pytest.skip(f"{cls_name} is not available in installed spd_learn")
     if name == "SPDNet":
         return sm.SPDNet(input_type="raw", n_chans=6, subspacedim=4, n_outputs=3), (4, 6, 64)
     if name == "SPDNet_fused":
@@ -618,7 +615,6 @@ def _build_test_model(name: str):
 )
 def test_models_outputs_gradients_and_cuda_graph(model_name):
     _require_cuda_available()
-    _require_hooks()
 
     torch.manual_seed(42)
     ref, shape = _build_test_model(model_name)
@@ -695,7 +691,6 @@ def test_models_outputs_gradients_and_cuda_graph(model_name):
 def test_multistep_graph_replay_matches_eager_state_and_buffers(model_name):
     """Check that replay matches eager updates to parameters, optimizer state, and buffers."""
     _require_cuda_available()
-    _require_hooks()
 
     torch.manual_seed(123)
     base, shape = _build_test_model(model_name)

@@ -26,16 +26,6 @@ def _require_cuda() -> None:
         pytest.skip("needs CUDA")
 
 
-def _require_hooks():
-    import spd_learn.functional as sf
-
-    if not hasattr(sf, "spectral_backend"):
-        if STRICT_GPU_CI:
-            pytest.fail("SPDLEARN_KERNEL_STRICT_GPU_CI=1 requires spd_learn spectral_backend hooks")
-        pytest.skip("requires spd_learn spectral_backend hooks")
-    return sf
-
-
 def _random_orthogonal(n: int, seed: int = 0) -> torch.Tensor:
     g = torch.Generator(device="cpu").manual_seed(seed)
     Q, _ = torch.linalg.qr(torch.randn(n, n, generator=g, dtype=torch.float64))
@@ -162,7 +152,6 @@ def test_indefinite_and_large_spectra(dtype):
 def test_raw_eigh_backward_conventions_vs_loewner():
     """Verify raw eigh backward matches PyTorch on separated spectra and document exact-tie gap."""
     _require_cuda()
-    _require_hooks()
 
     # 1. Separated & moderately clustered spectra: raw K.eigh backward matches torch.linalg.eigh.
     for gap in (1e-4, 1e-2, 0.5):
@@ -221,7 +210,6 @@ def test_raw_eigh_backward_conventions_vs_loewner():
 def test_loewner_frechet_derivative_oracle_repeated_and_clustered(op_name, scipy_fn, gap):
     """Compare Loewner spectral backward under K.use_backend() to SciPy block-triangular oracle."""
     _require_cuda()
-    _require_hooks()
 
     eigs = [0.8, 0.8 + gap, 0.8 + 2.0 * gap, 2.5, 2.5 + gap, 4.2]
     X0 = _rotated_from_eigs(eigs, dtype=torch.float64, seed=31)

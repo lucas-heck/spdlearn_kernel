@@ -1,0 +1,20 @@
+[general]
+name = "spdlearn-kernel"
+version = 0
+edition = 6
+license = "BSD-3-Clause"
+backends = ["cuda"]
+
+[general.cuda]
+# kernel-builder minver accepts major.minor only; runtime requires CUDA 12.6 Update 2+ (libcusolver >= 11.7.1).
+minver = "12.6"
+
+[torch]
+minver = "2.8"
+src = ["torch-ext/torch_binding.cpp"]
+
+[kernel.cusolver]
+language = "cpp-cuda"
+depends = ["torch"]
+cuda-flags = ["-DSPDLEARN_KERNEL_HUB"]
+src = ["src/spdlearn_kernel/csrc/cusolver.cu"]

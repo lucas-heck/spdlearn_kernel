@@ -2,9 +2,8 @@
 #
 # GitHub-hosted GPU runners require a Team or Enterprise plan, so this workflow is
 # manual-only (`workflow_dispatch`) and never runs automatically. The same checks run
-# locally on any CUDA machine (see "Verify" in README.md):
-#   SPDLEARN_KERNEL_STRICT_GPU_CI=1 uv run pytest -v
-#   SPDLEARN_KERNEL_STRICT_GPU_CI=1 uv run pytest -v -m model_compatibility
+# locally on a CUDA machine (see "Verify" in README.md). Provision the runner
+# with CMake and HF kernel-builder on PATH alongside the CUDA toolkit.
 #
 # To run it on GitHub, register a self-hosted runner with the labels below, start it
 # only while needed, and dispatch the workflow from `main`. Never add a `pull_request`
@@ -59,7 +58,14 @@ jobs:
           assert info["cusolver_version"] is not None
           PY
 
-      - name: Run default GPU and numerical tests (strict mode)
+      - name: Build the HF cuSOLVER variant for this runner
+        run: |
+          artifact="$RUNNER_TEMP/spdlearn-hub-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          PYTHON=.venv/bin/python ./scripts/build_hub_preview.sh "$artifact"
+          test -d "$artifact/build"
+          echo "SPDLEARN_HUB_ARTIFACT=$artifact" >> "$GITHUB_ENV"
+
+      - name: Run default GPU, HF artifact, and numerical tests (strict mode)
         run: .venv/bin/pytest -v
 
       - name: Run extended model compatibility tests

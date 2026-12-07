@@ -9,7 +9,14 @@
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
 #include <cusolver_common.h>
+#ifdef SPDLEARN_KERNEL_HUB
+#include <ATen/DynamicLibrary.h>
+
+#include <mutex>
+#include <string>
+#else
 #include <torch/csrc/utils/pybind.h>
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -23,6 +30,73 @@
 #endif
 
 namespace {
+
+#ifdef SPDLEARN_KERNEL_HUB
+// kernel-builder links only Torch and the CUDA runtime, so the Hub build resolves
+// cuSOLVER at runtime. at::DynamicLibrary is PyTorch's own loader, so lookups by
+// bare name search PyTorch's library paths and find the cuSOLVER PyTorch uses.
+#define SPDLEARN_STRINGIFY_(x) #x
+#define SPDLEARN_STRINGIFY(x) SPDLEARN_STRINGIFY_(x)
+constexpr const char* kCusolverLibrary = "libcusolver.so." SPDLEARN_STRINGIFY(CUSOLVER_VER_MAJOR);
+// PyTorch builds with lazy CUDA linear algebra load cuSOLVER through this library on
+// their first linalg call, loading it exactly as below. Builds that link cuSOLVER
+// into libtorch_cuda.so do not ship it.
+constexpr const char* kTorchCudaLinalgLibrary = "libtorch_cuda_linalg.so";
+
+// Loaded libraries stay loaded for the life of the process, as in PyTorch.
+at::DynamicLibrary* load_library(const char* name, std::string& error) {
+  try {
+    return new at::DynamicLibrary(name);
+  } catch (const c10::Error& e) {
+    error = e.what_without_backtrace();
+    return nullptr;
+  }
+}
+
+at::DynamicLibrary& cusolver_library() {
+  // Cache only successful loads, so a failed attempt is retried on the next call.
+  static std::mutex mutex;
+  static at::DynamicLibrary* linalg = nullptr;
+  static at::DynamicLibrary* cusolver = nullptr;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (cusolver == nullptr) {
+    std::string linalg_error;
+    if (linalg == nullptr) {
+      linalg = load_library(kTorchCudaLinalgLibrary, linalg_error);
+    }
+    std::string cusolver_error;
+    cusolver = load_library(kCusolverLibrary, cusolver_error);
+    if (cusolver == nullptr && !linalg_error.empty()) {
+      cusolver_error +=
+          std::string("; loading ") + kTorchCudaLinalgLibrary + " also failed: " + linalg_error;
+    }
+    TORCH_CHECK(cusolver != nullptr, "Could not load ", kCusolverLibrary, ": ", cusolver_error,
+                ". This kernel was built with CUDA ", CUDART_VERSION / 1000,
+                " and uses the cuSOLVER of a CUDA ", CUDART_VERSION / 1000, " PyTorch build.");
+  }
+  return *cusolver;
+}
+
+void* cusolver_symbol(const char* name) {
+  try {
+    return cusolver_library().sym(name);
+  } catch (const c10::Error& e) {
+    TORCH_CHECK(false, "Could not resolve ", name, " in ", kCusolverLibrary, ": ",
+                e.what_without_backtrace(),
+                ". spdlearn_kernel requires libcusolver >= 11.7.1 (CUDA 12.6 Update 2+). "
+                "Upgrade your PyTorch CUDA wheel (e.g. cu126 with CUDA 12.6u2+, cu128, or cu13x).");
+  }
+}
+
+// Each call site resolves its entry point once; a failed resolution is retried.
+#define CUSOLVER_FN(fn)                                                                 \
+  ([]() -> decltype(&fn) {                                                              \
+    static const auto resolved = reinterpret_cast<decltype(&fn)>(cusolver_symbol(#fn)); \
+    return resolved;                                                                    \
+  }())
+#else
+#define CUSOLVER_FN(fn) fn
+#endif
 
 template <typename T>
 __device__ __forceinline__ T quiet_nan();
@@ -67,11 +141,18 @@ __global__ void mask_failed_eigenpairs(const T* input, T* values, T* vectors, co
 struct SolverState {
   cusolverDnHandle_t handle = nullptr;
   cusolverDnParams_t params = nullptr;
-  explicit SolverState(int device) : device_(device) {
-    TORCH_CUSOLVER_CHECK(cusolverDnCreate(&handle));
-    const auto status = cusolverDnCreateParams(&params);
+  // Resolve every entry point before acquiring anything, so a failed lookup cannot
+  // leak the handle or throw from the destructor.
+  explicit SolverState(int device)
+      : device_(device),
+        destroy_(CUSOLVER_FN(cusolverDnDestroy)),
+        destroy_params_(CUSOLVER_FN(cusolverDnDestroyParams)) {
+    const auto create = CUSOLVER_FN(cusolverDnCreate);
+    const auto create_params = CUSOLVER_FN(cusolverDnCreateParams);
+    TORCH_CUSOLVER_CHECK(create(&handle));
+    const auto status = create_params(&params);
     if (status != CUSOLVER_STATUS_SUCCESS) {
-      cusolverDnDestroy(handle);
+      destroy_(handle);
       TORCH_CUSOLVER_CHECK(status);
     }
   }
@@ -80,18 +161,20 @@ struct SolverState {
   SolverState(SolverState&&) = delete;
   SolverState& operator=(SolverState&&) = delete;
   ~SolverState() {
-    cusolverDnDestroyParams(params);
+    destroy_params_(params);
     // Guard against thread/process teardown after the CUDA runtime has unloaded.
     // If cudaGetDevice fails, skipping destroy leaks harmlessly instead of crashing.
     int previous;
     if (cudaGetDevice(&previous) == cudaSuccess && cudaSetDevice(device_) == cudaSuccess) {
-      cusolverDnDestroy(handle);
+      destroy_(handle);
       cudaSetDevice(previous);
     }
   }
 
  private:
   int device_;
+  decltype(&cusolverDnDestroy) destroy_;
+  decltype(&cusolverDnDestroyParams) destroy_params_;
 };
 
 const SolverState& get_solver(int dev) {
@@ -99,6 +182,7 @@ const SolverState& get_solver(int dev) {
   return solvers.try_emplace(dev, dev).first->second;
 }
 
+#ifndef SPDLEARN_KERNEL_HUB
 std::tuple<int, int, int> cusolver_version() {
   int major = 0, minor = 0, patch = 0;
   TORCH_CUSOLVER_CHECK(cusolverGetProperty(MAJOR_VERSION, &major));
@@ -132,6 +216,7 @@ std::tuple<int64_t, int64_t> workspace_query(int64_t batch, int64_t n, c10::Scal
   TORCH_CHECK(dev_bytes <= INT64_MAX && host_bytes <= INT64_MAX, "cuSOLVER workspace is too large");
   return {static_cast<int64_t>(dev_bytes), static_cast<int64_t>(host_bytes)};
 }
+#endif
 
 std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
   TORCH_CHECK(X.is_cuda(), "X must be a CUDA tensor");
@@ -145,7 +230,9 @@ std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
   auto W = at::empty({batch, n}, X.options());
   if (batch == 0 || n == 0) {
     if (compute_vectors) {
-      return {W, at::empty({batch, n, n}, X.options()),
+      // Keep the column-major layout of nonempty results so fake kernels need no
+      // branch on a possibly data-dependent batch size.
+      return {W, at::empty({batch, n, n}, X.options()).transpose(1, 2),
               at::zeros({batch}, X.options().dtype(at::kInt))};
     }
     return {W, at::zeros({batch}, X.options().dtype(at::kInt))};
@@ -161,10 +248,10 @@ std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
   const auto stream = at::cuda::getCurrentCUDAStream();
   const int dev = X.get_device();
   const auto& solver = get_solver(dev);
-  TORCH_CUSOLVER_CHECK(cusolverDnSetStream(solver.handle, stream));
+  TORCH_CUSOLVER_CHECK(CUSOLVER_FN(cusolverDnSetStream)(solver.handle, stream));
   size_t dev_bytes = 0, host_bytes = 0;
   const int64_t lda = std::max<int64_t>(1, n);
-  TORCH_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+  TORCH_CUSOLVER_CHECK(CUSOLVER_FN(cusolverDnXsyevBatched_bufferSize)(
       solver.handle, solver.params, jobz, CUBLAS_FILL_MODE_LOWER, n, dt, A.data_ptr(), lda, dt,
       W.data_ptr(), dt, &dev_bytes, &host_bytes, batch));
   TORCH_CHECK(dev_bytes <= INT64_MAX && host_bytes <= INT64_MAX, "cuSOLVER workspace is too large");
@@ -185,10 +272,10 @@ std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
                     host_ptr, host_ws.storage().data_ptr().get_context(), stream.unwrap()),
                 "Failed to record CUDA stream event for cuSOLVER pinned host workspace");
   }
-  TORCH_CUSOLVER_CHECK(cusolverDnXsyevBatched(solver.handle, solver.params, jobz,
-                                              CUBLAS_FILL_MODE_LOWER, n, dt, A.data_ptr(), lda, dt,
-                                              W.data_ptr(), dt, dev_ws.data_ptr(), dev_bytes,
-                                              host_ptr, host_bytes, info.data_ptr<int>(), batch));
+  TORCH_CUSOLVER_CHECK(CUSOLVER_FN(cusolverDnXsyevBatched)(
+      solver.handle, solver.params, jobz, CUBLAS_FILL_MODE_LOWER, n, dt, A.data_ptr(), lda, dt,
+      W.data_ptr(), dt, dev_ws.data_ptr(), dev_bytes, host_ptr, host_bytes, info.data_ptr<int>(),
+      batch));
   // Forward failures through the public API without a host-side info check.
   AT_DISPATCH_FLOATING_TYPES(A.scalar_type(), "mask_failed_eigenpairs", [&] {
     scalar_t* vec_ptr = compute_vectors ? A.data_ptr<scalar_t>() : nullptr;
@@ -205,12 +292,20 @@ std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
 
 std::vector<at::Tensor> syev_batched(at::Tensor X) { return syev_batched_impl(std::move(X), true); }
 
+#ifndef SPDLEARN_KERNEL_HUB
 std::vector<at::Tensor> syev_batched_eigvalsh(at::Tensor X) {
   return syev_batched_impl(std::move(X), false);
 }
+#endif
 
 }  // namespace
 
+#ifdef SPDLEARN_KERNEL_HUB
+std::tuple<at::Tensor, at::Tensor> spdlearn_hub_eigh(const at::Tensor& X) {
+  auto result = syev_batched(X);
+  return {result[0], result[1]};
+}
+#else
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("syev_batched", &syev_batched, "Batched cuSOLVER eigh without host info check (CUDA)");
   m.def("syev_batched_eigvalsh", &syev_batched_eigvalsh,
@@ -220,3 +315,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("workspace_query", &workspace_query,
         "Return (dev_bytes, host_bytes) workspace requested by cusolverDnXsyevBatched");
 }
+#endif
