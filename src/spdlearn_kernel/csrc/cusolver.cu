@@ -292,11 +292,9 @@ std::vector<at::Tensor> syev_batched_impl(at::Tensor X, bool compute_vectors) {
 
 std::vector<at::Tensor> syev_batched(at::Tensor X) { return syev_batched_impl(std::move(X), true); }
 
-#ifndef SPDLEARN_KERNEL_HUB
 std::vector<at::Tensor> syev_batched_eigvalsh(at::Tensor X) {
   return syev_batched_impl(std::move(X), false);
 }
-#endif
 
 }  // namespace
 
@@ -305,6 +303,8 @@ std::tuple<at::Tensor, at::Tensor> spdlearn_hub_eigh(const at::Tensor& X) {
   auto result = syev_batched(X);
   return {result[0], result[1]};
 }
+
+at::Tensor spdlearn_hub_eigvalsh(const at::Tensor& X) { return syev_batched_eigvalsh(X)[0]; }
 #else
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("syev_batched", &syev_batched, "Batched cuSOLVER eigh without host info check (CUDA)");

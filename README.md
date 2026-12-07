@@ -1,8 +1,8 @@
 # spdlearn_kernel
 
-An optional cuSOLVER backend for [SPD Learn](https://github.com/spdlearn/spd_learn).
+Optional PyTorch kernels for symmetric positive-definite (SPD) matrix operations, with integration for [SPD Learn](https://github.com/spdlearn/spd_learn).
 
-It computes batched symmetric eigendecompositions (`eigh` and inference-optimized `NOVECTOR` `eigvalsh`) for real `float32` and `float64` CUDA tensors while keeping solver status on the GPU, eliminating host-device synchronizations so spectral layers run asynchronously and can be captured inside a `torch.cuda.CUDAGraph`.
+Currently provides batched CUDA cuSOLVER symmetric eigendecompositions (`eigh` and inference-optimized `NOVECTOR` `eigvalsh`) for real `float32` and `float64` tensors while keeping solver status on the GPU, eliminating host-device synchronizations so spectral layers run asynchronously and can be captured inside a `torch.cuda.CUDAGraph`.
 
 ## Install
 
@@ -56,7 +56,7 @@ with kernel.use_backend(hub_kernel=artifact):
     output = model(inputs)
 ```
 
-SPD Learn routes eigendecompositions in the context, including those used by `ReEig` and `LogEig`, through the artifact. The prebuilt path handles float32 and float64 CUDA tensors with `UPLO="L"`. Calls requiring autograd through `eigh` itself use PyTorch, while SPD Learn's spectral functions supply their own backward.
+SPD Learn routes eigendecompositions (`eigh` and `eigvalsh`) in the context through the artifact. The prebuilt path handles `float32` and `float64` CUDA tensors (and `float16`/`bfloat16` under `torch.autocast("cuda")`, computed in `float32`) with `UPLO="L"`, including reverse-mode autograd, `torch.compile(fullgraph=True)`, and `CUDAGraph` capture.
 
 - Build a local Linux CUDA variant:
   ```bash
@@ -66,7 +66,7 @@ SPD Learn routes eigendecompositions in the context, including those used by `Re
   ```bash
   python examples/hub_training.py --local /path/to/hub-variant
   # Once published to the Hub, pin a full 40-character commit SHA:
-  # python examples/hub_training.py --repo <owner/repo> --revision <40-hex-sha>
+  # python examples/hub_training.py --repo spdlearn/spdlearn-kernel --revision <40-hex-sha>
   ```
 - Enter the backend context outside `torch.compile(fullgraph=True)` or before CUDA graph capture. For SPDNet CUDA Graph replay, apply `kernel.sync_free_cayley(model, force_cusolver_lu=True)` before capture. Try either mode with `examples/hub_training.py --mode compile` or `--mode cuda-graph`.
 
