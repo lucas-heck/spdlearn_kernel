@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from types import ModuleType
 
 from torch import Tensor
 
@@ -21,16 +22,19 @@ class _KernelBackend:
         return cusolver_eigvalsh(X)
 
 
-def _require_spd_learn_hooks():
-    import spd_learn.functional as sf
+class _PrebuiltBackend:
+    """Expose only a prebuilt kernel's `eigh` to SPD Learn's spectral functions.
 
-    if not hasattr(sf, "set_spectral_backend") or not hasattr(sf, "spectral_backend"):
-        raise RuntimeError(
-            "spdlearn_kernel requires SPD Learn with spectral backend hooks "
-            "(the PyPI release of spd-learn does not yet expose spectral_backend; "
-            "see README.md for installing the hook-enabled fork)."
-        )
-    return sf
+    SPD Learn resolves every spectral op by attribute name on the active backend,
+    so activating the loaded module directly would expose its whole namespace.
+    """
+
+    def __init__(self, kernel: ModuleType):
+        eigh = getattr(kernel, "eigh", None)
+        if not callable(eigh):
+            raise ValueError("hub_kernel must export a callable eigh(X, UPLO=...)")
+        # Store the callable as `eigh` itself so no other name is dispatchable.
+        self.eigh = eigh
 
 
 def _backend(fused: bool, solver: str) -> _KernelBackend:
@@ -41,19 +45,35 @@ def _backend(fused: bool, solver: str) -> _KernelBackend:
 
 def enable(fused: bool = False, solver: str = "cusolver") -> _KernelBackend:
     """Install the cuSOLVER backend for SPD Learn."""
+    from spd_learn.functional import set_spectral_backend
+
     backend = _backend(fused, solver)
-    _require_spd_learn_hooks().set_spectral_backend(backend)
+    set_spectral_backend(backend)
     return backend
 
 
 def disable() -> None:
     """Restore SPD Learn's default PyTorch backend."""
-    _require_spd_learn_hooks().set_spectral_backend(None)
+    from spd_learn.functional import set_spectral_backend
+
+    set_spectral_backend(None)
 
 
 @contextmanager
-def use_backend(fused: bool = False, solver: str = "cusolver"):
-    """Use the cuSOLVER backend for the duration of this context."""
-    backend = _backend(fused, solver)
-    with _require_spd_learn_hooks().spectral_backend(backend) as active:
+def use_backend(
+    fused: bool = False, solver: str = "cusolver", *, hub_kernel: ModuleType | None = None
+):
+    """Use the cuSOLVER backend for the duration of this context.
+
+    Pass a prebuilt module loaded by `kernels.get_kernel` or
+    `kernels.get_local_kernel` to use its `eigh` instead of the JIT extension;
+    no other attribute of that module is exposed to SPD Learn.
+    Enter the context before running or capturing the model.
+    """
+    from spd_learn.functional import spectral_backend
+
+    backend: _KernelBackend | _PrebuiltBackend = _backend(fused, solver)
+    if hub_kernel is not None:
+        backend = _PrebuiltBackend(hub_kernel)
+    with spectral_backend(backend) as active:
         yield active

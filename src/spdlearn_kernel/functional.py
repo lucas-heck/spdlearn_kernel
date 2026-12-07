@@ -25,17 +25,15 @@ def _cusolver_supported(X: Tensor) -> bool:
 def _eigh_op(X: Tensor) -> tuple[Tensor, Tensor]:
     n = X.shape[-1]
     S, U, _ = _ext.load().syev_batched(X.reshape(-1, n, n))
-    return S.reshape(X.shape[:-1]), U.reshape(X.shape)
+    # Restore batch dimensions on the row-major view so eager and compiled
+    # strides stay column-major across all batch ranks, including empty batches.
+    return S.reshape(X.shape[:-1]), U.mT.reshape(X.shape).mT
 
 
 @_eigh_op.register_fake
 def _(X: Tensor) -> tuple[Tensor, Tensor]:
-    n = X.shape[-1]
-    flat = X.reshape(-1, n, n)
-    U = X.new_empty(flat.shape)
-    if flat.shape[0] != 0:
-        U = U.mT  # cuSOLVER writes column-major eigenvectors.
-    return X.new_empty(X.shape[:-1]), U.reshape(X.shape)
+    # cuSOLVER writes column-major eigenvectors; empty batches keep that layout.
+    return X.new_empty(X.shape[:-1]), X.new_empty(X.shape).mT
 
 
 def _eigh_setup(ctx, inputs, output):

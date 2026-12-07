@@ -1,0 +1,375 @@
+import copy
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+import torch
+from kernels import get_local_kernel
+from spd_learn.functional import dispatch_spectral, get_spectral_backend
+from spd_learn.models import SPDNet
+from torch.utils._python_dispatch import TorchDispatchMode
+
+import spdlearn_kernel as K
+from spdlearn_kernel import _ext
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CUDA = torch.cuda.is_available() and torch.version.cuda is not None
+STRICT_GPU_CI = os.environ.get("SPDLEARN_KERNEL_STRICT_GPU_CI", "").lower() in ("1", "true", "yes")
+
+
+@pytest.fixture
+def artifact_path():
+    raw = os.environ.get("SPDLEARN_HUB_ARTIFACT")
+    if not raw:
+        pytest.skip("Set SPDLEARN_HUB_ARTIFACT to a built HF kernel variant directory")
+    path = Path(raw).resolve()
+    if not path.is_dir():
+        pytest.fail(f"SPDLEARN_HUB_ARTIFACT does not exist: {path}")
+    return path
+
+
+@pytest.fixture
+def artifact(artifact_path, monkeypatch):
+    def fail_jit():
+        pytest.fail("Prebuilt eigh must not load the JIT extension")
+
+    monkeypatch.setattr(_ext, "load", fail_jit)
+    return get_local_kernel(artifact_path)
+
+
+class _EighCounter(TorchDispatchMode):
+    def __init__(self):
+        self.hub_eigh = self.captured_eigh = self.aten_eigh = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        name = str(func)
+        if name.startswith("_spdlearn_kernel_") and name.endswith(".eigh.default"):
+            self.hub_eigh += 1
+            self.captured_eigh += torch.cuda.is_current_stream_capturing()
+        elif name == "aten._linalg_eigh.default":
+            self.aten_eigh += 1
+        return func(*args, **(kwargs or {}))
+
+
+def _hub_eigh_calls(gm: torch.fx.GraphModule) -> int:
+    pattern = re.compile(r"_spdlearn_kernel_\w+\.eigh(\.default)?")
+    return sum(
+        pattern.fullmatch(str(node.target)) is not None
+        for module in gm.modules()
+        if isinstance(module, torch.fx.GraphModule)
+        for node in module.graph.nodes
+        if node.op == "call_function"
+    )
+
+
+def _inductor_counting_hub_eigh(counts: list[int]):
+    from torch._inductor.compile_fx import compile_fx
+
+    def backend(gm, example_inputs):
+        counts.append(_hub_eigh_calls(gm))
+        return compile_fx(gm, example_inputs)
+
+    return backend
+
+
+def test_prebuilt_backend_is_scoped_and_validated():
+    original = get_spectral_backend()
+    artifact = ModuleType("prebuilt_eigh")
+    with pytest.raises(ValueError, match="hub_kernel must export a callable eigh"):
+        with K.use_backend(hub_kernel=artifact):
+            pytest.fail("Invalid artifact activated")
+
+    uplo_calls = []
+
+    def eigh(X, UPLO="L"):
+        uplo_calls.append(UPLO)
+        return torch.linalg.eigh(X, UPLO=UPLO)
+
+    def matrix_log(X):
+        pytest.fail("Module attributes other than eigh must not become spectral ops")
+
+    artifact.eigh = eigh
+    artifact.matrix_log = matrix_log
+    X = torch.diag(torch.tensor([1.0, 2.0, 3.0]))
+    with K.use_backend(hub_kernel=artifact) as active:
+        assert get_spectral_backend() is active
+        assert [name for name in dir(active) if not name.startswith("__")] == ["eigh"]
+        assert dispatch_spectral("matrix_log", X) is NotImplemented
+        torch.testing.assert_close(
+            dispatch_spectral("eigh", X, UPLO="U"), torch.linalg.eigh(X, UPLO="U")
+        )
+        assert uplo_calls == ["U"]
+        with K.use_backend() as jit:
+            assert get_spectral_backend() is jit
+        assert get_spectral_backend() is active
+    assert get_spectral_backend() is original
+
+
+def test_hub_artifact_resolves_cusolver_at_runtime(artifact_path):
+    # Standard kernel-builder builds link only Torch and the CUDA runtime.
+    readelf = shutil.which("readelf")
+    if readelf is None:
+        if STRICT_GPU_CI:
+            pytest.fail("SPDLEARN_KERNEL_STRICT_GPU_CI=1 requires binutils readelf")
+        pytest.skip("needs binutils readelf")
+    libraries = sorted((artifact_path / "build").glob("*/*.so"))
+    assert libraries
+    for library in libraries:
+        out = subprocess.run(
+            [readelf, "-W", "-d", "--dyn-syms", str(library)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        needed = [line for line in out.splitlines() if "(NEEDED)" in line]
+        assert not [line for line in needed if "libcusolver" in line], needed
+        undefined = [
+            fields[7].split("@")[0]
+            for fields in (line.split() for line in out.splitlines())
+            if len(fields) >= 8 and fields[6] == "UND"
+        ]
+        assert not [name for name in undefined if name.startswith("cusolver")], undefined
+
+
+_LAZY_CUSOLVER_SCRIPT = """
+import glob
+import json
+import sys
+from pathlib import Path
+
+# Keep PyTorch's wheel from preloading cuSOLVER, as source and conda builds behave.
+_glob = glob.glob
+glob.glob = lambda pattern, *a, **k: [] if "libcusolver" in pattern else _glob(pattern, *a, **k)
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+glob.glob = _glob
+
+
+def mapped(name):
+    with open("/proc/self/maps") as maps:
+        return sorted({line.split()[-1] for line in maps if name in line})
+
+
+X = torch.diag(torch.tensor([1.0, 2.0, 3.0], device="cuda", dtype=torch.float64))
+if sys.argv[1] == "hub":
+    from kernels import get_local_kernel
+
+    first = get_local_kernel(Path(sys.argv[2])).eigh
+else:
+    first = torch.linalg.eigh
+result = {"before": mapped("libcusolver.so")}
+if not result["before"]:
+    # The profiler also records ATen calls made inside the Hub op.
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        values, _ = first(X)
+    torch.testing.assert_close(values, X.diagonal())
+    names = [event.name for event in prof.events()]
+    result["calls"] = {
+        "hub": sum(n.startswith("_spdlearn_kernel_") and n.endswith("::eigh") for n in names),
+        "aten": names.count("aten::_linalg_eigh"),
+    }
+    result["first"] = mapped("libcusolver.so")
+    result["linalg"] = bool(mapped("libtorch_cuda_linalg.so"))
+    torch.linalg.eigh(X)
+    torch.cuda.synchronize()
+    result["after"] = mapped("libcusolver.so")
+print(json.dumps(result))
+"""
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path):
+    if not (Path(torch.__file__).parent / "lib" / "libtorch_cuda_linalg.so").is_file():
+        pytest.skip("This PyTorch build links cuSOLVER into libtorch_cuda.so")
+    # The parent's loader settings must not stand in for PyTorch's own lookup.
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
+
+    def run(first: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-c", _LAZY_CUSOLVER_SCRIPT, first, str(artifact_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # PyTorch loads cuSOLVER through its linalg library on first use.
+    pytorch = run("torch")
+    if pytorch["before"]:
+        message = f"PyTorch loaded cuSOLVER before its first eigh: {pytorch['before']}"
+        if STRICT_GPU_CI:
+            pytest.fail(message)
+        pytest.skip(message)
+    assert pytorch["linalg"] and len(pytorch["first"]) == 1, pytorch
+    # The Hub op itself must run, load that same copy through the same library, and
+    # PyTorch must keep using it.
+    hub = run("hub")
+    assert not hub["before"], f"Loading the Hub kernel loaded cuSOLVER early: {hub}"
+    assert hub["calls"] == {"hub": 1, "aten": 0}, hub
+    assert hub["linalg"], hub
+    assert hub["first"] == hub["after"] == pytorch["first"], hub
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_public_prebuilt_eigh(artifact, dtype):
+    assert artifact.__all__ == ["eigh"]
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    factors = torch.randn(2, 3, 6, 6, device="cuda", dtype=dtype, generator=generator)
+    matrices = factors @ factors.mT
+    with _EighCounter() as calls:
+        eigenvalues, eigenvectors = artifact.eigh(matrices)
+    assert (calls.hub_eigh, calls.aten_eigh) == (1, 0)
+    torch.testing.assert_close(eigenvalues, torch.linalg.eigvalsh(matrices))
+    torch.testing.assert_close(
+        (eigenvectors * eigenvalues.unsqueeze(-2)) @ eigenvectors.mT, matrices
+    )
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+def test_public_eigh_fallbacks(artifact):
+    diagonal = torch.diag(torch.tensor([1.0, 2.0, 3.0], device="cuda"))
+    with _EighCounter() as calls:
+        torch.testing.assert_close(artifact.eigh(diagonal.cpu()), torch.linalg.eigh(diagonal.cpu()))
+        torch.testing.assert_close(
+            artifact.eigh(diagonal, UPLO="U"), torch.linalg.eigh(diagonal, UPLO="U")
+        )
+        x = diagonal.clone().requires_grad_()
+        (grad,) = torch.autograd.grad(artifact.eigh(x)[0].sum(), x)
+        torch.testing.assert_close(grad, torch.eye(3, device="cuda"))
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(diagonal, torch.ones_like(diagonal))
+            tangent = torch.autograd.forward_ad.unpack_dual(artifact.eigh(dual)[0]).tangent
+            torch.testing.assert_close(tangent, diagonal.new_ones(3))
+    assert calls.hub_eigh == 0
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+def test_public_eigh_compiles_with_data_dependent_batch(artifact):
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    factors = torch.randn(3, 5, 5, device="cuda", dtype=torch.float64, generator=generator)
+    matrices = factors @ factors.mT
+
+    def masked_eigh(X, mask):
+        return artifact.eigh(X[mask])
+
+    with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True), torch.no_grad():
+        compiled = torch.compile(masked_eigh, fullgraph=True)
+        for mask in ([False, False, False], [False, True, False], [True, False, True]):
+            mask = torch.tensor(mask, device="cuda")
+            eigenvalues, eigenvectors = compiled(matrices, mask)
+            ref_eigenvalues, ref_eigenvectors = artifact.eigh(matrices[mask])
+            torch.testing.assert_close(eigenvalues, ref_eigenvalues)
+            assert eigenvectors.shape == ref_eigenvectors.shape
+            assert eigenvectors.stride() == ref_eigenvectors.stride()
+            torch.testing.assert_close(
+                (eigenvectors * eigenvalues.unsqueeze(-2)) @ eigenvectors.mT, matrices[mask]
+            )
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+def test_spdnet_training_with_prebuilt_backend(artifact):
+    helpers = runpy.run_path(str(REPO_ROOT / "examples" / "hub_training.py"))
+    train_eager = helpers["_train_steps"]
+    train_graph = helpers["_train_cuda_graph"]
+
+    torch.manual_seed(42)
+    stock = SPDNet(n_chans=8, n_outputs=4, subspacedim=6).cuda().train()
+    K.sync_free_cayley(stock, force_cusolver_lu=True)
+    eager, compiled, graphed = (copy.deepcopy(stock) for _ in range(3))
+    inputs = torch.randn(16, 8, 128, device="cuda")
+    targets = torch.arange(16, device="cuda") % 4
+
+    stock_losses, stock_logits, stock_grads = train_eager(stock, inputs, targets, steps=5)
+    with K.use_backend(hub_kernel=artifact):
+        with _EighCounter() as eager_calls:
+            eager_result = train_eager(eager, inputs, targets, steps=5)
+        compiled_eigh: list[int] = []
+        compiled_result = train_eager(
+            compiled,
+            inputs,
+            targets,
+            steps=5,
+            run_fn=torch.compile(
+                compiled, backend=_inductor_counting_hub_eigh(compiled_eigh), fullgraph=True
+            ),
+        )
+        with _EighCounter() as graph_calls:
+            graph_result = train_graph(graphed, inputs, targets, steps=5)
+
+    assert (eager_calls.hub_eigh, eager_calls.aten_eigh) == (10, 0)
+    # ReEig and LogEig each trace one prebuilt eigh into every compiled graph.
+    assert compiled_eigh and set(compiled_eigh) == {2}, compiled_eigh
+    assert (graph_calls.captured_eigh, graph_calls.aten_eigh) == (2, 0)
+    stock_parameters = dict(stock.named_parameters())
+    for model, result in (
+        (eager, eager_result),
+        (compiled, compiled_result),
+        (graphed, graph_result),
+    ):
+        losses, logits, grads = result
+        torch.testing.assert_close(
+            torch.tensor(losses), torch.tensor(stock_losses), atol=1e-4, rtol=1e-4
+        )
+        torch.testing.assert_close(logits, stock_logits, atol=1e-4, rtol=1e-4)
+        for name, param in model.named_parameters():
+            torch.testing.assert_close(grads[name], stock_grads[name], atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(param, stock_parameters[name], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+def test_hub_training_loads_without_nvcc_or_jit_cache(artifact_path, tmp_path):
+    jit_cache = tmp_path / "torch_extensions"
+    empty_bin = tmp_path / "empty_bin"
+    jit_cache.mkdir()
+    empty_bin.mkdir()
+    env = {
+        **os.environ,
+        "PATH": str(empty_bin),
+        "TORCH_EXTENSIONS_DIR": str(jit_cache),
+        "HF_HUB_OFFLINE": "1",
+    }
+    for var in ("CUDA_HOME", "CUDA_PATH", "PYTORCH_NVCC", "LD_LIBRARY_PATH"):
+        env.pop(var, None)
+
+    script = """
+import runpy
+import shutil
+import sys
+
+from spdlearn_kernel import _ext
+
+assert shutil.which("nvcc") is None
+
+def fail_jit():
+    raise AssertionError("Prebuilt eigh must not load the JIT extension")
+
+_ext.load = fail_jit
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(REPO_ROOT / "examples" / "hub_training.py"),
+            "--local",
+            str(artifact_path),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Using prebuilt cuSOLVER eigh" in proc.stdout
+    assert not list(jit_cache.iterdir())
