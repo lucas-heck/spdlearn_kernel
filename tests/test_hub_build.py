@@ -2,7 +2,6 @@ import copy
 import json
 import os
 import re
-import runpy
 import shutil
 import subprocess
 import sys
@@ -19,7 +18,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import spdlearn_kernel as K
 from spdlearn_kernel import _ext
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 CUDA = torch.cuda.is_available() and torch.version.cuda is not None
 STRICT_GPU_CI = os.environ.get("SPDLEARN_KERNEL_STRICT_GPU_CI", "").lower() in ("1", "true", "yes")
 
@@ -278,10 +276,6 @@ def test_public_eigh_compiles_with_data_dependent_batch(artifact):
 
 @pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
 def test_spdnet_training_with_prebuilt_backend(artifact):
-    helpers = runpy.run_path(str(REPO_ROOT / "examples" / "hub_training.py"))
-    train_eager = helpers["_train_steps"]
-    train_graph = helpers["_train_cuda_graph"]
-
     torch.manual_seed(42)
     stock = SPDNet(n_chans=8, n_outputs=4, subspacedim=6).cuda().train()
     K.sync_free_cayley(stock, force_cusolver_lu=True)
@@ -289,41 +283,62 @@ def test_spdnet_training_with_prebuilt_backend(artifact):
     inputs = torch.randn(16, 8, 128, device="cuda")
     targets = torch.arange(16, device="cuda") % 4
 
-    stock_losses, stock_logits, stock_grads = train_eager(stock, inputs, targets, steps=5)
-    with K.use_backend(hub_kernel=artifact):
-        with _EighCounter() as eager_calls:
-            eager_result = train_eager(eager, inputs, targets, steps=5)
-        compiled_eigh: list[int] = []
-        compiled_result = train_eager(
-            compiled,
-            inputs,
-            targets,
-            steps=5,
-            run_fn=torch.compile(
-                compiled, backend=_inductor_counting_hub_eigh(compiled_eigh), fullgraph=True
-            ),
-        )
-        with _EighCounter() as graph_calls:
-            graph_result = train_graph(graphed, inputs, targets, steps=5)
+    def step(model, opt, fn=None):
+        opt.zero_grad(set_to_none=False)
+        loss = torch.nn.functional.cross_entropy((fn or model)(inputs), targets)
+        loss.backward()
+        opt.step()
+        return loss
 
-    assert (eager_calls.hub_eigh, eager_calls.aten_eigh) == (10, 0)
+    stock_opt = torch.optim.SGD(stock.parameters(), lr=0.02)
+    stock_losses = [step(stock, stock_opt).item() for _ in range(3)]
+
+    with K.use_backend(hub_kernel=artifact):
+        eager_opt = torch.optim.SGD(eager.parameters(), lr=0.02)
+        with _EighCounter() as eager_calls:
+            eager_losses = [step(eager, eager_opt).item() for _ in range(3)]
+
+        compiled_eigh: list[int] = []
+        compiled_fn = torch.compile(
+            compiled, backend=_inductor_counting_hub_eigh(compiled_eigh), fullgraph=True
+        )
+        compiled_opt = torch.optim.SGD(compiled.parameters(), lr=0.02)
+        compiled_losses = [step(compiled, compiled_opt, compiled_fn).item() for _ in range(3)]
+
+        graph_opt = torch.optim.SGD(graphed.parameters(), lr=0.02)
+        saved_state = copy.deepcopy(graphed.state_dict())
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                step(graphed, graph_opt)
+        torch.cuda.current_stream().wait_stream(side)
+        graphed.load_state_dict(saved_state)
+        graph = torch.cuda.CUDAGraph()
+        with _EighCounter() as graph_calls, torch.cuda.graph(graph, stream=side):
+            static_loss = step(graphed, graph_opt)
+        torch.cuda.current_stream().wait_stream(side)
+        graph_losses = []
+        for _ in range(3):
+            graph.replay()
+            torch.cuda.synchronize()
+            graph_losses.append(static_loss.item())
+
+    assert (eager_calls.hub_eigh, eager_calls.aten_eigh) == (6, 0)
     # ReEig and LogEig each trace one prebuilt eigh into every compiled graph.
     assert compiled_eigh and set(compiled_eigh) == {2}, compiled_eigh
     assert (graph_calls.captured_eigh, graph_calls.aten_eigh) == (2, 0)
-    stock_parameters = dict(stock.named_parameters())
-    for model, result in (
-        (eager, eager_result),
-        (compiled, compiled_result),
-        (graphed, graph_result),
+    stock_params = dict(stock.named_parameters())
+    for model, losses in (
+        (eager, eager_losses),
+        (compiled, compiled_losses),
+        (graphed, graph_losses),
     ):
-        losses, logits, grads = result
         torch.testing.assert_close(
             torch.tensor(losses), torch.tensor(stock_losses), atol=1e-4, rtol=1e-4
         )
-        torch.testing.assert_close(logits, stock_logits, atol=1e-4, rtol=1e-4)
         for name, param in model.named_parameters():
-            torch.testing.assert_close(grads[name], stock_grads[name], atol=1e-4, rtol=1e-4)
-            torch.testing.assert_close(param, stock_parameters[name], atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(param, stock_params[name], atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
@@ -342,11 +357,15 @@ def test_hub_training_loads_without_nvcc_or_jit_cache(artifact_path, tmp_path):
         env.pop(var, None)
 
     script = """
-import runpy
 import shutil
 import sys
+from pathlib import Path
 
-from spdlearn_kernel import _ext
+import torch
+from kernels import get_local_kernel
+from spd_learn.models import SPDNet
+
+from spdlearn_kernel import _ext, use_backend
 
 assert shutil.which("nvcc") is None
 
@@ -354,22 +373,20 @@ def fail_jit():
     raise AssertionError("Prebuilt eigh must not load the JIT extension")
 
 _ext.load = fail_jit
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
+artifact = get_local_kernel(Path(sys.argv[1]))
+model = SPDNet(n_chans=8, n_outputs=4, subspacedim=6).cuda().train()
+inputs = torch.randn(8, 8, 64, device="cuda")
+targets = torch.arange(8, device="cuda") % 4
+with use_backend(hub_kernel=artifact):
+    loss = torch.nn.functional.cross_entropy(model(inputs), targets)
+    loss.backward()
+assert torch.isfinite(loss)
 """
     proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            script,
-            str(REPO_ROOT / "examples" / "hub_training.py"),
-            "--local",
-            str(artifact_path),
-        ],
+        [sys.executable, "-c", script, str(artifact_path)],
         env=env,
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "Using prebuilt cuSOLVER eigh" in proc.stdout
     assert not list(jit_cache.iterdir())

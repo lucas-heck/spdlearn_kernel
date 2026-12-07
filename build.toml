@@ -6,6 +6,7 @@ license = "BSD-3-Clause"
 backends = ["cuda"]
 
 [general.cuda]
+# kernel-builder minver accepts major.minor only; runtime requires CUDA 12.6 Update 2+ (libcusolver >= 11.7.1).
 minver = "12.6"
 
 [torch]

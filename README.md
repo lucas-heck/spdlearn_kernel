@@ -62,7 +62,7 @@ SPD Learn routes eigendecompositions in the context, including those used by `Re
   ```bash
   ./scripts/build_hub_preview.sh /path/to/hub-variant
   ```
-- Reproduce the SPDNet training check, which compares three SGD steps against stock SPD Learn from the same initialization:
+- Run the SPDNet training example:
   ```bash
   python examples/hub_training.py --local /path/to/hub-variant
   # Once published to the Hub, pin a full 40-character commit SHA:

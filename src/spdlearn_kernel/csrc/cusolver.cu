@@ -77,7 +77,16 @@ at::DynamicLibrary& cusolver_library() {
   return *cusolver;
 }
 
-void* cusolver_symbol(const char* name) { return cusolver_library().sym(name); }
+void* cusolver_symbol(const char* name) {
+  try {
+    return cusolver_library().sym(name);
+  } catch (const c10::Error& e) {
+    TORCH_CHECK(false, "Could not resolve ", name, " in ", kCusolverLibrary, ": ",
+                e.what_without_backtrace(),
+                ". spdlearn_kernel requires libcusolver >= 11.7.1 (CUDA 12.6 Update 2+). "
+                "Upgrade your PyTorch CUDA wheel (e.g. cu126 with CUDA 12.6u2+, cu128, or cu13x).");
+  }
+}
 
 // Each call site resolves its entry point once; a failed resolution is retried.
 #define CUSOLVER_FN(fn)                                                                 \
