@@ -285,7 +285,7 @@ def test_spdnet_training_with_prebuilt_backend(artifact):
 
     def step(model, opt, fn=None):
         opt.zero_grad(set_to_none=False)
-        loss = torch.nn.functional.cross_entropy((fn or model)(inputs), targets)
+        loss = torch.nn.functional.cross_entropy((model if fn is None else fn)(inputs), targets)
         loss.backward()
         opt.step()
         return loss
