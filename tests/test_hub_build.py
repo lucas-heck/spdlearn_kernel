@@ -45,12 +45,16 @@ def artifact(artifact_path, monkeypatch):
 class _EighCounter(TorchDispatchMode):
     def __init__(self):
         self.hub_eigh = self.captured_eigh = self.aten_eigh = 0
+        self.hub_eigvalsh = self.captured_eigvalsh = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         name = str(func)
         if name.startswith("_spdlearn_kernel_") and name.endswith(".eigh.default"):
             self.hub_eigh += 1
             self.captured_eigh += torch.cuda.is_current_stream_capturing()
+        elif name.startswith("_spdlearn_kernel_") and name.endswith(".eigvalsh.default"):
+            self.hub_eigvalsh += 1
+            self.captured_eigvalsh += torch.cuda.is_current_stream_capturing()
         elif name == "aten._linalg_eigh.default":
             self.aten_eigh += 1
         return func(*args, **(kwargs or {}))
@@ -107,6 +111,16 @@ def test_prebuilt_backend_is_scoped_and_validated():
         with K.use_backend() as jit:
             assert get_spectral_backend() is jit
         assert get_spectral_backend() is active
+    assert get_spectral_backend() is original
+
+    artifact.eigvalsh = lambda X, UPLO="L": torch.linalg.eigvalsh(X, UPLO=UPLO)
+    with K.use_backend(hub_kernel=artifact) as active:
+        assert sorted(name for name in dir(active) if not name.startswith("__")) == [
+            "eigh",
+            "eigvalsh",
+        ]
+        assert dispatch_spectral("matrix_log", X) is NotImplemented
+        torch.testing.assert_close(dispatch_spectral("eigvalsh", X), torch.linalg.eigvalsh(X))
     assert get_spectral_backend() is original
 
 
@@ -219,36 +233,129 @@ def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path):
 
 @pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_public_prebuilt_eigh(artifact, dtype):
-    assert artifact.__all__ == ["eigh"]
+def test_public_prebuilt_eigh_and_eigvalsh(artifact, dtype):
+    assert artifact.__all__ == ["eigh", "eigvalsh"]
     generator = torch.Generator(device="cuda").manual_seed(42)
     factors = torch.randn(2, 3, 6, 6, device="cuda", dtype=dtype, generator=generator)
-    matrices = factors @ factors.mT
+    matrices = factors @ factors.mT + torch.eye(6, device="cuda", dtype=dtype)
     with _EighCounter() as calls:
         eigenvalues, eigenvectors = artifact.eigh(matrices)
-    assert (calls.hub_eigh, calls.aten_eigh) == (1, 0)
-    torch.testing.assert_close(eigenvalues, torch.linalg.eigvalsh(matrices))
+        with torch.no_grad():
+            vals_only = artifact.eigvalsh(matrices)
+    assert (calls.hub_eigh, calls.hub_eigvalsh, calls.aten_eigh) == (1, 1, 0)
+    ref = torch.linalg.eigvalsh(matrices)
+    torch.testing.assert_close(eigenvalues, ref)
+    torch.testing.assert_close(vals_only, ref)
     torch.testing.assert_close(
         (eigenvectors * eigenvalues.unsqueeze(-2)) @ eigenvectors.mT, matrices
     )
+
+    # Grad-enabled eigvalsh routes through eigh so backward has eigenvectors.
+    xg = matrices.clone().requires_grad_(True)
+    with _EighCounter() as grad_calls:
+        artifact.eigvalsh(xg).sin().sum().backward()
+    assert (grad_calls.hub_eigh, grad_calls.hub_eigvalsh, grad_calls.aten_eigh) == (1, 0, 0)
+    xref = matrices.clone().requires_grad_(True)
+    torch.linalg.eigvalsh(xref).sin().sum().backward()
+    torch.testing.assert_close(xg.grad, xref.grad)
+
+
+def _capture_graph(fn, *, reset=None, warmup=3):
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(warmup):
+            fn()
+    torch.cuda.current_stream().wait_stream(side)
+    if reset is not None:
+        reset()
+    graph = torch.cuda.CUDAGraph()
+    with _EighCounter() as calls, torch.cuda.graph(graph, stream=side):
+        out = fn()
+    torch.cuda.current_stream().wait_stream(side)
+    return graph, out, calls
+
+
+@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+def test_public_eigh_autograd_and_autocast(artifact):
+    g = torch.Generator(device="cuda").manual_seed(11)
+    A = torch.randn(2, 5, 5, device="cuda", dtype=torch.float64, generator=g)
+    X = A @ A.mT + torch.eye(5, device="cuda", dtype=torch.float64)
+
+    def f(Z):
+        Z = 0.5 * (Z + Z.mT)
+        S, U = artifact.eigh(Z)
+        return (U * S.sin().unsqueeze(-2)) @ U.mT
+
+    with _EighCounter() as calls:
+        assert torch.autograd.gradcheck(f, (X.clone().requires_grad_(True),), eps=1e-6, atol=1e-6)
+    assert calls.hub_eigh > 0 and calls.aten_eigh == 0
+
+    eye = torch.eye(5, device="cuda", dtype=torch.float64).unsqueeze(0).requires_grad_(True)
+    S, U = artifact.eigh(eye)
+    (S.sum() + (U * torch.arange(1, 6, device="cuda", dtype=torch.float64)).sum()).backward()
+    assert torch.isfinite(eye.grad).all()
+
+    Xh = X.to(torch.bfloat16).requires_grad_(True)
+    with _EighCounter() as ac, torch.autocast("cuda", dtype=torch.bfloat16):
+        Sh, Uh = artifact.eigh(Xh)
+        ((Uh * Sh.sin().unsqueeze(-2)) @ Uh.mT).sum().backward()
+    assert (ac.hub_eigh, ac.aten_eigh) == (1, 0)
+    assert Sh.dtype == Uh.dtype == torch.float32 and torch.isfinite(Xh.grad).all()
+
+    # Compiled backward, sync-free check, and CUDAGraph replay (backward + NOVECTOR).
+    xc, xref = X.clone().requires_grad_(True), X.clone().requires_grad_(True)
+    torch.compile(f, fullgraph=True)(xc).sum().backward()
+    f(xref).sum().backward()
+    torch.testing.assert_close(xc.grad, xref.grad)
+
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        f(X.clone().requires_grad_(True)).sum().backward()
+        with torch.no_grad():
+            artifact.eigvalsh(X)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+    buf = X.clone().requires_grad_(True)
+
+    def graph_body():
+        buf.grad = None
+        f(buf).sum().backward()
+        with torch.no_grad():
+            return artifact.eigvalsh(buf)
+
+    graph, vals_out, gc = _capture_graph(graph_body)
+    assert (gc.captured_eigh, gc.captured_eigvalsh, gc.aten_eigh) == (1, 1, 0)
+    X2 = (A * 1.5) @ (A * 1.5).mT + torch.eye(5, device="cuda", dtype=torch.float64)
+    buf.detach().copy_(X2)
+    graph.replay()
+    torch.cuda.synchronize()
+    x2_ref = X2.clone().requires_grad_(True)
+    f(x2_ref).sum().backward()
+    torch.testing.assert_close(vals_out, torch.linalg.eigvalsh(X2))
+    torch.testing.assert_close(buf.grad, x2_ref.grad)
 
 
 @pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
 def test_public_eigh_fallbacks(artifact):
     diagonal = torch.diag(torch.tensor([1.0, 2.0, 3.0], device="cuda"))
     with _EighCounter() as calls:
-        torch.testing.assert_close(artifact.eigh(diagonal.cpu()), torch.linalg.eigh(diagonal.cpu()))
-        torch.testing.assert_close(
-            artifact.eigh(diagonal, UPLO="U"), torch.linalg.eigh(diagonal, UPLO="U")
-        )
-        x = diagonal.clone().requires_grad_()
-        (grad,) = torch.autograd.grad(artifact.eigh(x)[0].sum(), x)
-        torch.testing.assert_close(grad, torch.eye(3, device="cuda"))
-        with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(diagonal, torch.ones_like(diagonal))
-            tangent = torch.autograd.forward_ad.unpack_dual(artifact.eigh(dual)[0]).tangent
-            torch.testing.assert_close(tangent, diagonal.new_ones(3))
-    assert calls.hub_eigh == 0
+        for fn, ref in (
+            (artifact.eigh, torch.linalg.eigh),
+            (artifact.eigvalsh, torch.linalg.eigvalsh),
+        ):
+            torch.testing.assert_close(fn(diagonal.cpu()), ref(diagonal.cpu()))
+            torch.testing.assert_close(fn(diagonal, UPLO="U"), ref(diagonal, UPLO="U"))
+            with torch.autograd.forward_ad.dual_level():
+                dual = torch.autograd.forward_ad.make_dual(diagonal, torch.ones_like(diagonal))
+                out = fn(dual)
+                vals = out[0] if isinstance(out, tuple) else out
+                torch.testing.assert_close(
+                    torch.autograd.forward_ad.unpack_dual(vals).tangent, diagonal.new_ones(3)
+                )
+    assert calls.hub_eigh == 0 and calls.hub_eigvalsh == 0
 
 
 @pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
@@ -260,11 +367,15 @@ def test_public_eigh_compiles_with_data_dependent_batch(artifact):
     def masked_eigh(X, mask):
         return artifact.eigh(X[mask])
 
+    def masked_eigvalsh(X, mask):
+        return artifact.eigvalsh(X[mask])
+
     with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True), torch.no_grad():
-        compiled = torch.compile(masked_eigh, fullgraph=True)
+        compiled_eigh = torch.compile(masked_eigh, fullgraph=True)
+        compiled_eigvalsh = torch.compile(masked_eigvalsh, fullgraph=True)
         for mask in ([False, False, False], [False, True, False], [True, False, True]):
             mask = torch.tensor(mask, device="cuda")
-            eigenvalues, eigenvectors = compiled(matrices, mask)
+            eigenvalues, eigenvectors = compiled_eigh(matrices, mask)
             ref_eigenvalues, ref_eigenvectors = artifact.eigh(matrices[mask])
             torch.testing.assert_close(eigenvalues, ref_eigenvalues)
             assert eigenvectors.shape == ref_eigenvectors.shape
@@ -272,6 +383,7 @@ def test_public_eigh_compiles_with_data_dependent_batch(artifact):
             torch.testing.assert_close(
                 (eigenvectors * eigenvalues.unsqueeze(-2)) @ eigenvectors.mT, matrices[mask]
             )
+            torch.testing.assert_close(compiled_eigvalsh(matrices, mask), ref_eigenvalues)
 
 
 @pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
@@ -307,17 +419,10 @@ def test_spdnet_training_with_prebuilt_backend(artifact):
 
         graph_opt = torch.optim.SGD(graphed.parameters(), lr=0.02)
         saved_state = copy.deepcopy(graphed.state_dict())
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(3):
-                step(graphed, graph_opt)
-        torch.cuda.current_stream().wait_stream(side)
-        graphed.load_state_dict(saved_state)
-        graph = torch.cuda.CUDAGraph()
-        with _EighCounter() as graph_calls, torch.cuda.graph(graph, stream=side):
-            static_loss = step(graphed, graph_opt)
-        torch.cuda.current_stream().wait_stream(side)
+        graph, static_loss, graph_calls = _capture_graph(
+            lambda: step(graphed, graph_opt),
+            reset=lambda: graphed.load_state_dict(saved_state),
+        )
         graph_losses = []
         for _ in range(3):
             graph.replay()

@@ -23,7 +23,7 @@ class _KernelBackend:
 
 
 class _PrebuiltBackend:
-    """Expose only a prebuilt kernel's `eigh` to SPD Learn's spectral functions.
+    """Expose only allowlisted spectral ops (`eigh`, optional `eigvalsh`) from a prebuilt kernel.
 
     SPD Learn resolves every spectral op by attribute name on the active backend,
     so activating the loaded module directly would expose its whole namespace.
@@ -33,8 +33,11 @@ class _PrebuiltBackend:
         eigh = getattr(kernel, "eigh", None)
         if not callable(eigh):
             raise ValueError("hub_kernel must export a callable eigh(X, UPLO=...)")
-        # Store the callable as `eigh` itself so no other name is dispatchable.
+        # Store only allowlisted callables so no other attribute is dispatchable.
         self.eigh = eigh
+        eigvalsh = getattr(kernel, "eigvalsh", None)
+        if callable(eigvalsh):
+            self.eigvalsh = eigvalsh
 
 
 def _backend(fused: bool, solver: str) -> _KernelBackend:
@@ -66,9 +69,9 @@ def use_backend(
     """Use the cuSOLVER backend for the duration of this context.
 
     Pass a prebuilt module loaded by `kernels.get_kernel` or
-    `kernels.get_local_kernel` to use its `eigh` instead of the JIT extension;
-    no other attribute of that module is exposed to SPD Learn.
-    Enter the context before running or capturing the model.
+    `kernels.get_local_kernel` to use its `eigh` (and `eigvalsh`, when exported)
+    instead of the JIT extension; no other attribute of that module is exposed to
+    SPD Learn. Enter the context before running or capturing the model.
     """
     from spd_learn.functional import spectral_backend
 
