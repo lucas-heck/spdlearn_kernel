@@ -70,10 +70,3 @@ jobs:
 
       - name: Run extended model compatibility tests
         run: .venv/bin/pytest -v -m model_compatibility
-
-      - name: Smoke-test examples on GPU
-        run: |
-          .venv/bin/python examples/basic_usage.py
-          .venv/bin/python examples/cuda_graph_training.py
-          .venv/bin/python examples/compile_training.py
-          .venv/bin/python examples/custom_spectral_layer.py

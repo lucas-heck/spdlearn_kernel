@@ -62,13 +62,7 @@ SPD Learn routes eigendecompositions (`eigh` and `eigvalsh`) in the context thro
   ```bash
   ./scripts/build_hub_preview.sh /path/to/hub-variant
   ```
-- Run the SPDNet training example:
-  ```bash
-  python examples/hub_training.py --local /path/to/hub-variant
-  # Once published to the Hub, pin a full 40-character commit SHA:
-  # python examples/hub_training.py --repo spdlearn/spdlearn-kernel --revision <40-hex-sha>
-  ```
-- Enter the backend context outside `torch.compile(fullgraph=True)` or before CUDA graph capture. For SPDNet CUDA Graph replay, apply `kernel.sync_free_cayley(model, force_cusolver_lu=True)` before capture. Try either mode with `examples/hub_training.py --mode compile` or `--mode cuda-graph`.
+- Enter the backend context outside `torch.compile(fullgraph=True)` or before CUDA graph capture. For CUDA graph replay, apply `kernel.patch_model(model, force_cusolver_lu=True)` before capture.
 
 ## Benchmark Summary
 
@@ -76,33 +70,32 @@ Training-step speedup of CUDA graph replay + kernel over stock SPD Learn (defaul
 
 GPU: **RTX 5070** (`sm_120`, Blackwell) with PyTorch `2.15.0+cu132`, cuSOLVER `12.2.0`
 
-| Speedup | Models |
-| :--- | :--- |
-| **3.7x–4.3x** | `CorNet`, `SPDResNet`, `SPDNetAE` |
-| **2.9x–3.4x** | `PhaseSPDNet`, `SPDNet`, `DeepGeoCCA`, `GyroSPD`, `RCEEGNet` |
-| **1.6x–2.1x** | `SPNN`, `GyroAtt`, `SPDMetaFormer`, `CorAtt` |
+| Speedup       | Models                                                           |
+| :------------ | :--------------------------------------------------------------- |
+| **3.7x–4.3x** | `CorNet`, `SPDResNet`, `SPDNetAE`                                |
+| **2.9x–3.4x** | `PhaseSPDNet`, `SPDNet`, `DeepGeoCCA`, `GyroSPD`, `RCEEGNet`     |
+| **1.6x–2.1x** | `SPNN`, `GyroAtt`, `SPDMetaFormer`, `CorAtt`                     |
 | **1.2x–1.5x** | `MAtt`, `SSGCNet`, `TSMNet`, `GraphCSPNet`, `EEGSPDNet`, `Green` |
 
 ### 100/300-epoch sweep wall time
 
 Each model and mode ran one sweep in a single process on the RTX 5070 with PyTorch `2.15.0+cu132` and FP32. Each sweep trained two seeds on each of three synthetic session sizes (288, 300, and 276 trials) for **100 or 300 epochs per run**, with a **batch size of 32**. Each cell lists the 100-epoch time first and the 300-epoch time second. All modes processed 5,600 and 16,800 batches, respectively, including partial batches. Each compiled mode started with a fresh TorchInductor cache. The cuSOLVER extension was built before timing and reused by both kernel modes. Wall time includes process startup, model compilation, and graph capture.
 
-| Model | Upstream main + `compile` | `compile` + kernel | Graph + kernel |
-| :--- | ---: | ---: | ---: |
-| `CorNet` | 27.05 / 38.93 s | 24.06 / 31.29 s | **8.15** / **20.05** s |
-| `SPDNet` | 13.24 / 22.38 s | 11.61 / 16.84 s | **5.20** / **10.90** s |
-| `MAtt` | 28.98 / 48.59 s | **25.94** / **41.10** s | 32.24 / 91.60 s |
-| `SPDMetaFormer` | 84.84 / 185.94 s | 55.72 / 102.37 s | **35.12** / **99.19** s |
-| `GraphCSPNet` | 79.49 / 183.95 s | 75.97 / 172.13 s | **56.75** / **162.80** s |
+| Model           | Upstream main + `compile` |      `compile` + kernel |           Graph + kernel |
+| :-------------- | ------------------------: | ----------------------: | -----------------------: |
+| `CorNet`        |           27.05 / 38.93 s |         24.06 / 31.29 s |   **8.15** / **20.05** s |
+| `SPDNet`        |           13.24 / 22.38 s |         11.61 / 16.84 s |   **5.20** / **10.90** s |
+| `MAtt`          |           28.98 / 48.59 s | **25.94** / **41.10** s |          32.24 / 91.60 s |
+| `SPDMetaFormer` |          84.84 / 185.94 s |        55.72 / 102.37 s |  **35.12** / **99.19** s |
+| `GraphCSPNet`   |          79.49 / 183.95 s |        75.97 / 172.13 s | **56.75** / **162.80** s |
 
 Both compiled modes use `torch.compile(mode="reduce-overhead")` on the model and AdamW step. Upstream GraphCSPNet uses CUDA graph output cloning.
 
-Graph + kernel covers the full-batch training step with a single capture ([graph example](examples/cuda_graph_training.py)). Compile + kernel can recover its startup cost when training steps are faster and the compiled code is reused across runs ([compile example](examples/compile_training.py)).
+Graph + kernel covers the full-batch training step with a single capture. Compile + kernel can recover its startup cost when training steps are faster and the compiled code is reused across runs. See [Train SPDNet with spdlearn_kernel](examples/02_train_spdnet.ipynb) for both modes.
 
 ## Verify
 
 ```bash
 uv run pytest -v                              # tests (set SPDLEARN_HUB_ARTIFACT=/path/to/hub-variant for Hub tests)
 uv run pytest -v -m model_compatibility       # extended model compatibility
-uv run python examples/benchmark.py           # ops + 18-model benchmark
 ```
