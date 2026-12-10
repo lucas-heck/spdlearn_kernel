@@ -69,7 +69,10 @@ exclude = ["uv.lock", ".github"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["model_compatibility: extended SPD Learn model parity and CUDA graph checks"]
+markers = [
+  "cuda: tests requiring an NVIDIA CUDA device",
+  "model_compatibility: extended SPD Learn model parity and CUDA graph checks",
+]
 
 [tool.ruff]
 line-length = 100

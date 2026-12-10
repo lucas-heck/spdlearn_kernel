@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 import pytest
@@ -14,16 +13,7 @@ from spd_learn.modules import ExpEig, LogEig
 
 import spdlearn_kernel as K
 
-CUDA = torch.cuda.is_available()
-STRICT_GPU_CI = os.environ.get("SPDLEARN_KERNEL_STRICT_GPU_CI", "").lower() in ("1", "true", "yes")
-needs_cuda = pytest.mark.skipif(not CUDA and not STRICT_GPU_CI, reason="needs CUDA")
-
-
-def _require_cuda() -> None:
-    if not CUDA:
-        if STRICT_GPU_CI:
-            pytest.fail("SPDLEARN_KERNEL_STRICT_GPU_CI=1 requires a CUDA device")
-        pytest.skip("needs CUDA")
+pytestmark = pytest.mark.cuda
 
 
 def _random_orthogonal(n: int, seed: int = 0) -> torch.Tensor:
@@ -76,7 +66,6 @@ def _assert_eigh_accurate(X: torch.Tensor, factor: float = 80.0):
     return S, U
 
 
-@needs_cuda
 @pytest.mark.parametrize(
     "dtype,gap",
     [
@@ -90,7 +79,6 @@ def _assert_eigh_accurate(X: torch.Tensor, factor: float = 80.0):
     ],
 )
 def test_repeated_and_clustered_spectra(dtype, gap):
-    _require_cuda()
     # Two clusters: around 1.0 (size 3) and around 4.0 (size 2), plus isolated 9.0.
     eigs = [1.0, 1.0 + gap, 1.0 + 2.0 * gap, 4.0, 4.0 + gap, 9.0]
     if gap == 0.0:
@@ -108,7 +96,6 @@ def test_repeated_and_clustered_spectra(dtype, gap):
         assert proj_err <= 200.0 * len(eigs) * torch.finfo(dtype).eps
 
 
-@needs_cuda
 @pytest.mark.parametrize(
     "dtype,cond",
     [
@@ -118,7 +105,6 @@ def test_repeated_and_clustered_spectra(dtype, gap):
     ],
 )
 def test_ill_conditioned_spd_spectrum(dtype, cond):
-    _require_cuda()
     n = 16
     eigs_spd = torch.exp(torch.linspace(0.0, -math.log(cond), n, dtype=torch.float64)).tolist()
     S, _ = _assert_eigh_accurate(_rotated_from_eigs(eigs_spd, dtype=dtype, seed=13)[None], 100.0)
@@ -134,10 +120,8 @@ def test_ill_conditioned_spd_spectrum(dtype, cond):
     )
 
 
-@needs_cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_indefinite_and_large_spectra(dtype):
-    _require_cuda()
     # Indefinite symmetric matrices (negative, zero, near-zero, and positive eigenvalues).
     eigs_indef = [-5.0, -5.0, -1e-5, 0.0, 0.0, 1e-5, 2.0, 2.0]
     _assert_eigh_accurate(_rotated_from_eigs(eigs_indef, dtype=dtype, seed=17)[None], 100.0)
@@ -148,10 +132,8 @@ def test_indefinite_and_large_spectra(dtype):
     _assert_eigh_accurate((base * scale)[None], 100.0)
 
 
-@needs_cuda
 def test_raw_eigh_backward_conventions_vs_loewner():
     """Verify raw eigh backward matches PyTorch on separated spectra and document exact-tie gap."""
-    _require_cuda()
 
     # 1. Separated & moderately clustered spectra: raw K.eigh backward matches torch.linalg.eigh.
     for gap in (1e-4, 1e-2, 0.5):
@@ -197,7 +179,6 @@ def test_raw_eigh_backward_conventions_vs_loewner():
     torch.testing.assert_close(a_loewner.grad, expected_grad, rtol=1e-10, atol=1e-10)
 
 
-@needs_cuda
 @pytest.mark.parametrize(
     "op_name,scipy_fn",
     [
@@ -209,7 +190,6 @@ def test_raw_eigh_backward_conventions_vs_loewner():
 @pytest.mark.parametrize("gap", [0.0, 1e-7])  # exactly repeated, and clustered
 def test_loewner_frechet_derivative_oracle_repeated_and_clustered(op_name, scipy_fn, gap):
     """Compare Loewner spectral backward under K.use_backend() to SciPy block-triangular oracle."""
-    _require_cuda()
 
     eigs = [0.8, 0.8 + gap, 0.8 + 2.0 * gap, 2.5, 2.5 + gap, 4.2]
     X0 = _rotated_from_eigs(eigs, dtype=torch.float64, seed=31)

@@ -18,9 +18,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import spdlearn_kernel as K
 from spdlearn_kernel import _ext
 
-CUDA = torch.cuda.is_available() and torch.version.cuda is not None
-STRICT_GPU_CI = os.environ.get("SPDLEARN_KERNEL_STRICT_GPU_CI", "").lower() in ("1", "true", "yes")
-
 
 @pytest.fixture
 def artifact_path():
@@ -124,11 +121,11 @@ def test_prebuilt_backend_is_scoped_and_validated():
     assert get_spectral_backend() is original
 
 
-def test_hub_artifact_resolves_cusolver_at_runtime(artifact_path):
+def test_hub_artifact_resolves_cusolver_at_runtime(artifact_path, strict_gpu_ci):
     # Standard kernel-builder builds link only Torch and the CUDA runtime.
     readelf = shutil.which("readelf")
     if readelf is None:
-        if STRICT_GPU_CI:
+        if strict_gpu_ci:
             pytest.fail("SPDLEARN_KERNEL_STRICT_GPU_CI=1 requires binutils readelf")
         pytest.skip("needs binutils readelf")
     libraries = sorted((artifact_path / "build").glob("*/*.so"))
@@ -197,8 +194,8 @@ print(json.dumps(result))
 """
 
 
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
-def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path):
+@pytest.mark.cuda
+def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path, strict_gpu_ci):
     if not (Path(torch.__file__).parent / "lib" / "libtorch_cuda_linalg.so").is_file():
         pytest.skip("This PyTorch build links cuSOLVER into libtorch_cuda.so")
     # The parent's loader settings must not stand in for PyTorch's own lookup.
@@ -218,7 +215,7 @@ def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path):
     pytorch = run("torch")
     if pytorch["before"]:
         message = f"PyTorch loaded cuSOLVER before its first eigh: {pytorch['before']}"
-        if STRICT_GPU_CI:
+        if strict_gpu_ci:
             pytest.fail(message)
         pytest.skip(message)
     assert pytorch["linalg"] and len(pytorch["first"]) == 1, pytorch
@@ -231,7 +228,7 @@ def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path):
     assert hub["first"] == hub["after"] == pytorch["first"], hub
 
 
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+@pytest.mark.cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_public_prebuilt_eigh_and_eigvalsh(artifact, dtype):
     assert artifact.__all__ == ["eigh", "eigvalsh"]
@@ -260,24 +257,8 @@ def test_public_prebuilt_eigh_and_eigvalsh(artifact, dtype):
     torch.testing.assert_close(xg.grad, xref.grad)
 
 
-def _capture_graph(fn, *, reset=None, warmup=3):
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        for _ in range(warmup):
-            fn()
-    torch.cuda.current_stream().wait_stream(side)
-    if reset is not None:
-        reset()
-    graph = torch.cuda.CUDAGraph()
-    with _EighCounter() as calls, torch.cuda.graph(graph, stream=side):
-        out = fn()
-    torch.cuda.current_stream().wait_stream(side)
-    return graph, out, calls
-
-
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
-def test_public_eigh_autograd_and_autocast(artifact):
+@pytest.mark.cuda
+def test_public_eigh_autograd_and_autocast(artifact, capture_graph, sync_free):
     g = torch.Generator(device="cuda").manual_seed(11)
     A = torch.randn(2, 5, 5, device="cuda", dtype=torch.float64, generator=g)
     X = A @ A.mT + torch.eye(5, device="cuda", dtype=torch.float64)
@@ -309,14 +290,10 @@ def test_public_eigh_autograd_and_autocast(artifact):
     f(xref).sum().backward()
     torch.testing.assert_close(xc.grad, xref.grad)
 
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
+    with sync_free():
         f(X.clone().requires_grad_(True)).sum().backward()
         with torch.no_grad():
             artifact.eigvalsh(X)
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
 
     buf = X.clone().requires_grad_(True)
 
@@ -326,8 +303,13 @@ def test_public_eigh_autograd_and_autocast(artifact):
         with torch.no_grad():
             return artifact.eigvalsh(buf)
 
-    graph, vals_out, gc = _capture_graph(graph_body)
-    assert (gc.captured_eigh, gc.captured_eigvalsh, gc.aten_eigh) == (1, 1, 0)
+    graph_calls = _EighCounter()
+    graph, vals_out = capture_graph(graph_body, capture_ctx=graph_calls)
+    assert (graph_calls.captured_eigh, graph_calls.captured_eigvalsh, graph_calls.aten_eigh) == (
+        1,
+        1,
+        0,
+    )
     X2 = (A * 1.5) @ (A * 1.5).mT + torch.eye(5, device="cuda", dtype=torch.float64)
     buf.detach().copy_(X2)
     graph.replay()
@@ -338,7 +320,7 @@ def test_public_eigh_autograd_and_autocast(artifact):
     torch.testing.assert_close(buf.grad, x2_ref.grad)
 
 
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+@pytest.mark.cuda
 def test_public_eigh_fallbacks(artifact):
     diagonal = torch.diag(torch.tensor([1.0, 2.0, 3.0], device="cuda"))
     with _EighCounter() as calls:
@@ -358,7 +340,7 @@ def test_public_eigh_fallbacks(artifact):
     assert calls.hub_eigh == 0 and calls.hub_eigvalsh == 0
 
 
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+@pytest.mark.cuda
 def test_public_eigh_compiles_with_data_dependent_batch(artifact):
     generator = torch.Generator(device="cuda").manual_seed(7)
     factors = torch.randn(3, 5, 5, device="cuda", dtype=torch.float64, generator=generator)
@@ -386,8 +368,8 @@ def test_public_eigh_compiles_with_data_dependent_batch(artifact):
             torch.testing.assert_close(compiled_eigvalsh(matrices, mask), ref_eigenvalues)
 
 
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
-def test_spdnet_training_with_prebuilt_backend(artifact):
+@pytest.mark.cuda
+def test_spdnet_training_with_prebuilt_backend(artifact, capture_graph):
     torch.manual_seed(42)
     stock = SPDNet(n_chans=8, n_outputs=4, subspacedim=6).cuda().train()
     K.sync_free_cayley(stock, force_cusolver_lu=True)
@@ -419,9 +401,11 @@ def test_spdnet_training_with_prebuilt_backend(artifact):
 
         graph_opt = torch.optim.SGD(graphed.parameters(), lr=0.02)
         saved_state = copy.deepcopy(graphed.state_dict())
-        graph, static_loss, graph_calls = _capture_graph(
+        graph_calls = _EighCounter()
+        graph, static_loss = capture_graph(
             lambda: step(graphed, graph_opt),
             reset=lambda: graphed.load_state_dict(saved_state),
+            capture_ctx=graph_calls,
         )
         graph_losses = []
         for _ in range(3):
@@ -446,7 +430,7 @@ def test_spdnet_training_with_prebuilt_backend(artifact):
             torch.testing.assert_close(param, stock_params[name], atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.skipif(not CUDA, reason="needs NVIDIA CUDA")
+@pytest.mark.cuda
 def test_hub_training_loads_without_nvcc_or_jit_cache(artifact_path, tmp_path):
     jit_cache = tmp_path / "torch_extensions"
     empty_bin = tmp_path / "empty_bin"
