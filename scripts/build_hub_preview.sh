@@ -25,7 +25,7 @@ trap 'rm -rf "$stage"' EXIT
 
 mkdir -p "$stage/src/spdlearn_kernel/csrc"
 cp "$root/build.toml" "$stage/"
-cp "$root/src/spdlearn_kernel/csrc/cusolver.cu" "$stage/src/spdlearn_kernel/csrc/"
+cp "$root/src/spdlearn_kernel/csrc/"*.cu "$stage/src/spdlearn_kernel/csrc/"
 cp -r "$root/torch-ext" "$stage/"
 find "$stage/torch-ext" \( -name "__pycache__" -o -name "*.py[co]" \) -exec rm -rf {} +
 

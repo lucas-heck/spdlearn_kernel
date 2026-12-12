@@ -10,33 +10,11 @@ from types import ModuleType
 
 import pytest
 import torch
-from kernels import get_local_kernel
 from spd_learn.functional import dispatch_spectral, get_spectral_backend
 from spd_learn.models import SPDNet
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import spdlearn_kernel as K
-from spdlearn_kernel import _ext
-
-
-@pytest.fixture
-def artifact_path():
-    raw = os.environ.get("SPDLEARN_HUB_ARTIFACT")
-    if not raw:
-        pytest.skip("Set SPDLEARN_HUB_ARTIFACT to a built HF kernel variant directory")
-    path = Path(raw).resolve()
-    if not path.is_dir():
-        pytest.fail(f"SPDLEARN_HUB_ARTIFACT does not exist: {path}")
-    return path
-
-
-@pytest.fixture
-def artifact(artifact_path, monkeypatch):
-    def fail_jit():
-        pytest.fail("Prebuilt eigh must not load the JIT extension")
-
-    monkeypatch.setattr(_ext, "load", fail_jit)
-    return get_local_kernel(artifact_path)
 
 
 class _EighCounter(TorchDispatchMode):
@@ -231,7 +209,7 @@ def test_hub_artifact_uses_pytorch_cusolver_when_loaded_lazily(artifact_path, st
 @pytest.mark.cuda
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_public_prebuilt_eigh_and_eigvalsh(artifact, dtype):
-    assert artifact.__all__ == ["eigh", "eigvalsh"]
+    assert artifact.__all__ == ["eigh", "eigvalsh", "sym_to_upper", "vec_to_sym"]
     generator = torch.Generator(device="cuda").manual_seed(42)
     factors = torch.randn(2, 3, 6, 6, device="cuda", dtype=dtype, generator=generator)
     matrices = factors @ factors.mT + torch.eye(6, device="cuda", dtype=dtype)

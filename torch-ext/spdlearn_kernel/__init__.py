@@ -1,11 +1,12 @@
-"""Prebuilt cuSOLVER eigensolver for the SPD Learn spectral backend."""
+"""Prebuilt CUDA cuSOLVER eigensolver and symmetric packing kernels for SPD Learn."""
 
 import torch
 
 from ._ops import add_op_namespace_prefix
 from ._ops import ops as _ops
+from ._packing import sym_to_upper, vec_to_sym
 
-__all__ = ["eigh", "eigvalsh"]
+__all__ = ["eigh", "eigvalsh", "sym_to_upper", "vec_to_sym"]
 
 _AUTOCAST_DTYPES = (torch.float16, torch.bfloat16)
 

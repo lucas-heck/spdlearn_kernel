@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import os
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 
 # Keep TorchInductor in-process during pytest so cold torch.compile tests
 # do not spawn os.cpu_count() Python+Triton worker subprocesses on <=16 GB hosts.
@@ -79,3 +80,27 @@ def capture_graph():
     if captured and CUDA:
         gc.collect()
         torch.cuda.empty_cache()
+
+
+@pytest.fixture
+def artifact_path():
+    raw = os.environ.get("SPDLEARN_HUB_ARTIFACT")
+    if not raw:
+        pytest.skip("Set SPDLEARN_HUB_ARTIFACT to a built HF kernel variant directory")
+    path = Path(raw).resolve()
+    if not path.is_dir():
+        pytest.fail(f"SPDLEARN_HUB_ARTIFACT does not exist: {path}")
+    return path
+
+
+@pytest.fixture
+def artifact(artifact_path, monkeypatch):
+    from kernels import get_local_kernel
+
+    from spdlearn_kernel import _ext
+
+    def fail_jit():
+        pytest.fail("Prebuilt artifact must not load the JIT extension")
+
+    monkeypatch.setattr(_ext, "load", fail_jit)
+    return get_local_kernel(artifact_path)

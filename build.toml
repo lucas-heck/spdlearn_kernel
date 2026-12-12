@@ -20,4 +20,4 @@ src = ["torch-ext/torch_binding.cpp"]
 language = "cpp-cuda"
 depends = ["torch"]
 cuda-flags = ["-DSPDLEARN_KERNEL_HUB"]
-src = ["src/spdlearn_kernel/csrc/cusolver.cu"]
+src = ["src/spdlearn_kernel/csrc/cusolver.cu", "src/spdlearn_kernel/csrc/packing.cu"]

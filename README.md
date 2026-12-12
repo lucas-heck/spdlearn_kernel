@@ -66,32 +66,36 @@ SPD Learn routes eigendecompositions (`eigh` and `eigvalsh`) in the context thro
 
 ## Benchmark Summary
 
-Training-step speedup of CUDA graph replay + kernel over stock SPD Learn (default `AdamW`) on all 18 SPD Learn models (`float32`, `batch=32`, `n_chans=22`, `n_times=1000`, `n_outputs=4`), using the same `spd_learn` codebase for every configuration. Each configuration ran in fresh interleaved subprocesses with 3 repeats, and all 18 models passed a multi-step replay parity gate.
+We benchmarked [SPD Learn `5797223`](https://github.com/spdlearn/spd_learn/commit/5797223a4720a3e4d8be54a79468bc3ba6a60d0c) on an **RTX 5070** (Blackwell, `sm_120`) with PyTorch `2.15.0+cu132` and cuSOLVER `12.2.0`. Both benchmarks used FP32, AdamW and synthetic EEG data with 22 channels, 1,000 samples per trial, four classes and a batch size of 32.
 
-GPU: **RTX 5070** (`sm_120`, Blackwell) with PyTorch `2.15.0+cu132`, cuSOLVER `12.2.0`
+### Training-step speedup
 
-| Speedup       | Models                                                           |
-| :------------ | :--------------------------------------------------------------- |
-| **3.7x–4.3x** | `CorNet`, `SPDResNet`, `SPDNetAE`                                |
-| **2.9x–3.4x** | `PhaseSPDNet`, `SPDNet`, `DeepGeoCCA`, `GyroSPD`, `RCEEGNet`     |
-| **1.6x–2.1x** | `SPNN`, `GyroAtt`, `SPDMetaFormer`, `CorAtt`                     |
-| **1.2x–1.5x** | `MAtt`, `SSGCNet`, `TSMNet`, `GraphCSPNet`, `EEGSPDNet`, `Green` |
+We compared stock SPD Learn in eager mode with CUDA Graph replay using the cuSOLVER and symmetric packing kernels. Speedup is the median of six paired ratios (eager time / replay time). We timed the forward pass, backward pass and optimizer update after warmup and graph capture.
+
+| Model         |   Speedup | Model           |   Speedup | Model         |   Speedup |
+| :------------ | --------: | :-------------- | --------: | :------------ | --------: |
+| `CorNet`      | **4.27×** | `DeepGeoCCA`    | **3.14×** | `MAtt`        | **1.50×** |
+| `SPDResNet`   | **4.04×** | `RCEEGNet`      | **3.01×** | `SSGCNet`     | **1.49×** |
+| `SPDNetAE`    | **3.91×** | `SPNN`          | **2.17×** | `TSMNet`      | **1.49×** |
+| `SPDNet`      | **3.50×** | `SPDMetaFormer` | **1.81×** | `GraphCSPNet` | **1.31×** |
+| `PhaseSPDNet` | **3.43×** | `GyroAtt`       | **1.81×** | `EEGSPDNet`   | **1.31×** |
+| `GyroSPD`     | **3.20×** | `CorAtt`        | **1.72×** | `Green`       | **1.22×** |
 
 ### 100/300-epoch sweep wall time
 
-Each model and mode ran one sweep in a single process on the RTX 5070 with PyTorch `2.15.0+cu132` and FP32. Each sweep trained two seeds on each of three synthetic session sizes (288, 300, and 276 trials) for **100 or 300 epochs per run**, with a **batch size of 32**. Each cell lists the 100-epoch time first and the 300-epoch time second. All modes processed 5,600 and 16,800 batches, respectively, including partial batches. Each compiled mode started with a fresh TorchInductor cache. The cuSOLVER extension was built before timing and reused by both kernel modes. Wall time includes process startup, model compilation, and graph capture.
+Each cell shows wall time in seconds for **100 / 300 epochs** per run. Bold marks the shortest measured time for each model and epoch count. Each timing comes from a single process that trained two seeds at each of three session sizes (288, 300 and 276 trials), for a total of 5,600 / 16,800 batches including partial batches.
 
-| Model           | Upstream main + `compile` |      `compile` + kernel |           Graph + kernel |
-| :-------------- | ------------------------: | ----------------------: | -----------------------: |
-| `CorNet`        |           27.05 / 38.93 s |         24.06 / 31.29 s |   **8.15** / **20.05** s |
-| `SPDNet`        |           13.24 / 22.38 s |         11.61 / 16.84 s |   **5.20** / **10.90** s |
-| `MAtt`          |           28.98 / 48.59 s | **25.94** / **41.10** s |          32.24 / 91.60 s |
-| `SPDMetaFormer` |          84.84 / 185.94 s |        55.72 / 102.37 s |  **35.12** / **99.19** s |
-| `GraphCSPNet`   |          79.49 / 183.95 s |        75.97 / 172.13 s | **56.75** / **162.80** s |
+| Model           | Stock + `compile` |      Kernel + `compile` |      Kernel + CUDA Graph |
+| :-------------- | ----------------: | ----------------------: | -----------------------: |
+| `CorNet`        |   26.71 / 36.34 s |         24.58 / 29.51 s |   **8.31** / **19.71** s |
+| `SPDNet`        |   13.65 / 21.27 s |         10.95 / 14.97 s |   **4.98** / **10.03** s |
+| `MAtt`          |   29.70 / 47.94 s | **26.62** / **39.22** s |          32.39 / 91.20 s |
+| `SPDMetaFormer` |  68.30 / 134.59 s |        57.69 / 103.60 s | **35.69** / **100.94** s |
+| `GraphCSPNet`   |  79.56 / 184.98 s |        77.45 / 177.78 s | **57.29** / **166.31** s |
 
-Both compiled modes use `torch.compile(mode="reduce-overhead")` on the model and AdamW step. Upstream GraphCSPNet uses CUDA graph output cloning.
+Wall time includes startup, compilation and graph capture as applicable. Both compiled modes use `torch.compile(mode="reduce-overhead")` on the model and AdamW step with a fresh TorchInductor cache. Stock `GraphCSPNet` uses CUDA graph output cloning.
 
-Graph + kernel covers the full-batch training step with a single capture. Compile + kernel can recover its startup cost when training steps are faster and the compiled code is reused across runs. See [Train SPDNet with spdlearn_kernel](examples/02_train_spdnet.ipynb) for both modes.
+We built the local CUDA extension before timing both kernel modes. Graph mode replays one captured step for full batches and runs partial batches eagerly. See [Train SPDNet with spdlearn_kernel](examples/02_train_spdnet.ipynb) for both modes.
 
 ## Verify
 

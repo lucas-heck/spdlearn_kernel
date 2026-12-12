@@ -306,10 +306,16 @@ std::tuple<at::Tensor, at::Tensor> spdlearn_hub_eigh(const at::Tensor& X) {
 
 at::Tensor spdlearn_hub_eigvalsh(const at::Tensor& X) { return syev_batched_eigvalsh(X)[0]; }
 #else
+at::Tensor spdlearn_pack_triangle(const at::Tensor& X, bool preserve_norm, bool upper, bool mirror);
+at::Tensor spdlearn_unpack_triangle(const at::Tensor& vec, int64_t n, bool preserve_norm,
+                                    bool upper, bool mirror);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("syev_batched", &syev_batched, "Batched cuSOLVER eigh without host info check (CUDA)");
   m.def("syev_batched_eigvalsh", &syev_batched_eigvalsh,
         "Batched cuSOLVER eigvalsh (NOVECTOR) without host info check (CUDA)");
+  m.def("pack_triangle", &spdlearn_pack_triangle, "Fused symmetric triangle packing (CUDA)");
+  m.def("unpack_triangle", &spdlearn_unpack_triangle, "Fused symmetric triangle unpacking (CUDA)");
   m.def("cusolver_version", &cusolver_version,
         "Return the runtime (major, minor, patch) version of the loaded libcusolver");
   m.def("workspace_query", &workspace_query,

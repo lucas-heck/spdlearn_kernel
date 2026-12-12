@@ -40,7 +40,7 @@ jobs:
         run: .venv/bin/mypy src/spdlearn_kernel
 
       - name: Check CUDA formatting (clang-format 20.1.0)
-        run: uvx clang-format==20.1.0 --dry-run --Werror src/spdlearn_kernel/csrc/cusolver.cu torch-ext/torch_binding.cpp
+        run: uvx clang-format==20.1.0 --dry-run --Werror src/spdlearn_kernel/csrc/cusolver.cu src/spdlearn_kernel/csrc/packing.cu torch-ext/torch_binding.cpp
 
       - name: Run CPU tests (fallback, packaging, metadata)
         run: .venv/bin/pytest -v
@@ -55,7 +55,8 @@ jobs:
           with zipfile.ZipFile(wheels[0]) as zf:
               names = zf.namelist()
           assert any(n.endswith("spdlearn_kernel/csrc/cusolver.cu") for n in names), names
-          print("Verified wheel contains cusolver.cu:", wheels[0])
+          assert any(n.endswith("spdlearn_kernel/csrc/packing.cu") for n in names), names
+          print("Verified wheel contains CUDA sources:", wheels[0])
           PY
 
   cuda-compile-matrix:

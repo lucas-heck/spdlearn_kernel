@@ -6,6 +6,8 @@ import torch
 from torch import Tensor
 
 from . import _ext
+from ._packing import sym_to_upper as sym_to_upper
+from ._packing import vec_to_sym as vec_to_sym
 
 _AUTOCAST_DTYPES = (torch.float16, torch.bfloat16)
 

@@ -85,7 +85,7 @@ def _build_extension(*, require_cuda_device: bool = True):
     try:
         mod = _load(
             name="spdlearn_kernel_cusolver",
-            sources=[str(_CSRC / "cusolver.cu")],
+            sources=[str(_CSRC / "cusolver.cu"), str(_CSRC / "packing.cu")],
             build_directory=_build_dir(),
             extra_cuda_cflags=["-O3", "-lineinfo"],
             extra_cflags=["-O3"],
