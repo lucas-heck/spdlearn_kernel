@@ -42,21 +42,34 @@ eigenvalues_only = kernel.eigvalsh(matrices)  # NOVECTOR path under torch.no_gra
 
 ## Prebuilt Hugging Face eigensolver
 
-The standard installation includes the Hugging Face `kernels` loader. Use it to load a prebuilt cuSOLVER eigensolver and train without `nvcc` or a local CUDA extension build.
+The standard installation includes the Hugging Face `kernels` loader. Setting
+`hub_kernel=True` opts into downloading and executing the pinned
+[spdlearn/spdlearn-kernel artifact](https://huggingface.co/kernels/spdlearn/spdlearn-kernel/tree/fd86ef517daa9ac92224ef1766159a333ec34d6a).
+The first call loads the matching binary and subsequent calls reuse it in the same process.
+If loading fails, the error propagates without starting a local build.
 
 ```python
-from pathlib import Path
-from kernels import get_local_kernel
 import spdlearn_kernel as kernel
 
-artifact = get_local_kernel(Path("/path/to/hub-variant"))
-values, vectors = artifact.eigh(matrices)
-
-with kernel.use_backend(hub_kernel=artifact):
+with kernel.use_backend(hub_kernel=True):
     output = model(inputs)
+    values, vectors = kernel.eigh(matrices)
+    values_only = kernel.eigvalsh(matrices)
 ```
 
-SPD Learn routes eigendecompositions (`eigh` and `eigvalsh`) in the context through the artifact. The prebuilt path handles `float32` and `float64` CUDA tensors (and `float16`/`bfloat16` under `torch.autocast("cuda")`, computed in `float32`) with `UPLO="L"`, including reverse-mode autograd, `torch.compile(fullgraph=True)`, and `CUDAGraph` capture.
+For a process-wide default, call `kernel.enable(hub_kernel=True)`. A nested
+`with kernel.use_backend(hub_kernel=False):` temporarily selects local JIT.
+Leaving a context restores the previous selection, including on exceptions.
+`kernel.disable()` resets the process default to PyTorch for SPD Learn and local
+execution for standalone calls. The explicit `kernel.cusolver_eigh` and
+`kernel.cusolver_eigvalsh` functions always use the local implementation.
+
+To preload the pinned module, call `artifact = kernel.load_hub_kernel()`.
+Both activation functions also accept `hub_kernel=artifact` for modules loaded
+with `kernels.get_kernel` or `kernels.get_local_kernel`. If a module exports only
+`eigh`, standalone `kernel.eigvalsh` uses its eigenvalues.
+
+The prebuilt path handles `float32` and `float64` CUDA tensors (and `float16`/`bfloat16` under `torch.autocast("cuda")`, computed in `float32`) with `UPLO="L"`, including reverse-mode autograd, `torch.compile(fullgraph=True)`, and `CUDAGraph` capture.
 
 - Build a local Linux CUDA variant:
   ```bash
