@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from . import _ext
+from ._hub import active_prebuilt_backend
 
 _AUTOCAST_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -103,16 +104,29 @@ def cusolver_eigvalsh(X: Tensor) -> Tensor:
     return _eigvalsh_op(X)
 
 
-def eigh(X: Tensor, *, solver: str = "auto") -> tuple[Tensor, Tensor]:
-    """Return ascending eigenvalues and column eigenvectors using the lower triangle.
-
-    The default falls back to PyTorch for inputs outside the cuSOLVER backend.
-    """
+def _validate_solver(X: Tensor, solver: str) -> None:
     if solver not in ("auto", "cusolver"):
         raise ValueError("solver must be 'auto' or 'cusolver'")
     if solver == "cusolver" and not _cusolver_supported(X):
         raise ValueError("cuSOLVER requires square float32/float64 CUDA matrices with n >= 1")
-    return cusolver_eigh(X)
+
+
+def eigh(X: Tensor, *, solver: str = "auto") -> tuple[Tensor, Tensor]:
+    """Return ascending eigenvalues and column eigenvectors using the lower triangle.
+
+    If a prebuilt backend declines the input, "auto" falls back to PyTorch
+    and "cusolver" raises ValueError.
+    """
+    _validate_solver(X, solver)
+    backend = active_prebuilt_backend()
+    if backend is None:
+        return cusolver_eigh(X)
+    result = backend.eigh(X, UPLO="L")
+    if result is not NotImplemented:
+        return result
+    if solver == "cusolver":
+        raise ValueError("The prebuilt cuSOLVER backend declined eigh for this input")
+    return torch.linalg.eigh(X)
 
 
 def eigvalsh(X: Tensor, *, solver: str = "auto") -> Tensor:
@@ -120,9 +134,23 @@ def eigvalsh(X: Tensor, *, solver: str = "auto") -> Tensor:
 
     Uses ``CUSOLVER_EIG_MODE_NOVECTOR`` when autograd is not active for ``X``,
     falling back to eigenvector computation when gradients are required.
+    If the prebuilt backend declines both operations, "auto" uses PyTorch
+    and "cusolver" raises ValueError.
     """
-    if solver not in ("auto", "cusolver"):
-        raise ValueError("solver must be 'auto' or 'cusolver'")
-    if solver == "cusolver" and not _cusolver_supported(X):
-        raise ValueError("cuSOLVER requires square float32/float64 CUDA matrices with n >= 1")
-    return cusolver_eigvalsh(X)
+    _validate_solver(X, solver)
+    backend = active_prebuilt_backend()
+    if backend is None:
+        return cusolver_eigvalsh(X)
+    op = getattr(backend, "eigvalsh", None)
+    if op is not None:
+        result = op(X, UPLO="L")
+        if result is not NotImplemented:
+            return result
+
+    # Older artifacts can still supply eigenvalues without invoking local JIT.
+    result = backend.eigh(X, UPLO="L")
+    if result is not NotImplemented:
+        return result[0]
+    if solver == "cusolver":
+        raise ValueError("The prebuilt cuSOLVER backend declined eigvalsh for this input")
+    return torch.linalg.eigvalsh(X)
