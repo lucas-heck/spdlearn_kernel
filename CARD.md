@@ -10,14 +10,12 @@ Prebuilt CUDA cuSOLVER symmetric eigensolvers (`eigh` and `NOVECTOR` `eigvalsh`)
 spectral layers run without host-device synchronizations and can be captured inside
 `torch.cuda.CUDAGraph` or compiled with `torch.compile(fullgraph=True)`.
 
-## Requirements & initial variants
+## Requirements & variants
 
-- **Platform:** Linux `x86_64`, NVIDIA GPU, and a PyTorch CUDA installation providing
-  `libcusolver >= 11.7.1` (CUDA 12.6 Update 2+).
-- **Runtime resolution:** resolves the cuSOLVER library PyTorch loads at runtime; no local
-  CUDA Toolkit (`nvcc`) is required.
-- **Initial verified variants:** `torch215-cu132-x86_64-linux` and
-  `torch211-cu128-x86_64-linux`.
+- **Platform:** Linux `x86_64`, NVIDIA GPU, and a PyTorch CUDA installation providing `libcusolver >= 11.7.1` (CUDA 12.6 Update 2+).
+- **Runtime resolution:** resolves the cuSOLVER library PyTorch loads at runtime; no local CUDA Toolkit (`nvcc`) is required.
+- **Variants:** all `x86_64-linux` CUDA variants supported by `kernel-builder` (CUDA
+12.6+, PyTorch 2.10–2.16);
 
 ## Standalone usage (PyTorch only)
 
@@ -64,3 +62,4 @@ with kernel.use_backend(hub_kernel=artifact):
 - Nonfinite lower-triangle entries or solver failures mask affected eigenpairs to `NaN` on
   device without host synchronization.
 - CPU tensors, `UPLO="U"`, complex dtypes, and forward-mode AD fall back to PyTorch.
+
